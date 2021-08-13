@@ -7,6 +7,10 @@ exchange = ccxt.binance({
     'secret': 'YOUR_API_SECRET',
 })
 
+# Slippage and Transaction Fee Constants
+SLIPPAGE_PERCENT = 0.5  # 0.5% slippage
+TRANSACTION_FEE_PERCENT = 0.1  # 0.1% transaction fee
+
 
 def get_ticker(symbol):
     ticker = exchange.fetch_ticker(symbol)
@@ -38,14 +42,21 @@ def moving_average_crossover_strategy(symbol, short_ma_period, long_ma_period):
     return 'hold'
 
 
-def execute_order(symbol, side, quantity):
+def execute_order(symbol, side, quantity, price):
+    # Apply slippage to the price
+    slippage = price * (SLIPPAGE_PERCENT / 100)
     if side == 'buy':
-        order = exchange.create_market_buy_order(symbol, quantity)
+        order_price = price + slippage
+        order = exchange.create_limit_buy_order(symbol, quantity, order_price)
     elif side == 'sell':
-        order = exchange.create_market_sell_order(symbol, quantity)
+        order_price = price - slippage
+        order = exchange.create_limit_sell_order(symbol, quantity, order_price)
     else:
         return None
-    return order
+
+    # Apply transaction fees
+    transaction_fee = order['cost'] * (TRANSACTION_FEE_PERCENT / 100)
+    return order, transaction_fee
 
 
 def calculate_market_depth(order_book, depth_percent=0.1):
@@ -53,6 +64,7 @@ def calculate_market_depth(order_book, depth_percent=0.1):
     total_buy_quantity = sum(bid[1] for bid in order_book['bids'][:int(len(order_book['bids']) * depth_percent)])
     total_sell_quantity = sum(ask[1] for ask in order_book['asks'][:int(len(order_book['asks']) * depth_percent)])
     return total_buy_quantity, total_sell_quantity
+
 
 def run_trading_bot(symbol, short_ma_period, long_ma_period, trade_amount):
     while True:
@@ -67,24 +79,26 @@ def run_trading_bot(symbol, short_ma_period, long_ma_period, trade_amount):
         depth_percent = 0.1  # 10% depth
         total_buy_quantity, total_sell_quantity = calculate_market_depth(order_book, depth_percent)
 
+        # Calculate slippage and transaction fee-adjusted buy and sell prices
+        buy_price = ask_price * (1 + (SLIPPAGE_PERCENT + TRANSACTION_FEE_PERCENT) / 100)
+        sell_price = bid_price * (1 - (SLIPPAGE_PERCENT + TRANSACTION_FEE_PERCENT) / 100)
+
         # Execute trades based on the trading strategy and market depth
         if signal == 'buy' and total_buy_quantity > total_sell_quantity:
             # Place a buy order only if the total buy quantity is greater than the total sell quantity
-            buy_price = ask_price * 1.01  # Set the buy price 1% above the current ask price
             execute_order(symbol, 'buy', trade_amount, buy_price)
         elif signal == 'sell' and total_sell_quantity > total_buy_quantity:
             # Place a sell order only if the total sell quantity is greater than the total buy quantity
-            sell_price = bid_price * 0.99  # Set the sell price 1% below the current bid price
             execute_order(symbol, 'sell', trade_amount, sell_price)
 
         time.sleep(60)  # Wait for 1 minute before the next iteration
-
 
 
 def get_all_usdt_trading_pairs():
     markets = exchange.load_markets()
     usdt_pairs = [symbol for symbol, data in markets.items() if 'USDT' in symbol and data['active']]
     return usdt_pairs
+
 
 if __name__ == '__main__':
     usdt_pairs = get_all_usdt_trading_pairs()
