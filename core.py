@@ -1,6 +1,7 @@
 import time
 from lib import *
 
+
 def moving_average_crossover_strategy(exchange, symbol, short_ma_period, long_ma_period):
     # Fetch historical prices
     ohlcv = exchange.fetch_ohlcv(symbol, '1d', limit=long_ma_period)
@@ -21,7 +22,6 @@ def moving_average_crossover_strategy(exchange, symbol, short_ma_period, long_ma
     return 'hold'
 
 
-
 def execute_order(exchange, symbol, side, quantity, price, SLIPPAGE_PERCENT, TRANSACTION_FEE_PERCENT):
     # Apply slippage to the price
     slippage = price * (SLIPPAGE_PERCENT / 100)
@@ -39,29 +39,34 @@ def execute_order(exchange, symbol, side, quantity, price, SLIPPAGE_PERCENT, TRA
     return order, transaction_fee
 
 
-def run_trading_bot(exchange, symbol, short_ma_period, long_ma_period, trade_amount, SLIPPAGE_PERCENT, TRANSACTION_FEE_PERCENT):
-    while True:
-        # Get current market data
-        ask_price, bid_price = get_ticker(symbol, exchange)
-        order_book = get_order_book(symbol, exchange)
+def run_trading_bot(exchange, symbol, short_ma_period, long_ma_period, trade_amount, SLIPPAGE_PERCENT,
+                    TRANSACTION_FEE_PERCENT):
+    # Get current market data
+    ask_price, bid_price = get_ticker(exchange, symbol)
+    order_book = get_order_book(exchange, symbol)
 
-        # Implement your trading strategy using the market data and order book
-        signal = moving_average_crossover_strategy(exchange, symbol, short_ma_period, long_ma_period)
+    if not ask_price or not bid_price:
+        return
 
-        # Calculate the market depth at a specified percentage (e.g., 10%)
-        depth_percent = 0.1  # 10% depth
-        total_buy_quantity, total_sell_quantity = calculate_market_depth(order_book, depth_percent)
+    # Implement your trading strategy using the market data and order book
+    signal = moving_average_crossover_strategy(exchange, symbol, short_ma_period, long_ma_period)
 
-        # Calculate slippage and transaction fee-adjusted buy and sell prices
-        buy_price = ask_price * (1 + (SLIPPAGE_PERCENT + TRANSACTION_FEE_PERCENT) / 100)
-        sell_price = bid_price * (1 - (SLIPPAGE_PERCENT + TRANSACTION_FEE_PERCENT) / 100)
+    # Calculate the market depth at a specified percentage (e.g., 10%)
+    depth_percent = 0.1  # 10% depth
+    total_buy_quantity, total_sell_quantity = calculate_market_depth(order_book, depth_percent)
 
-        # Execute trades based on the trading strategy and market depth
-        if signal == 'buy' and total_buy_quantity > total_sell_quantity:
-            # Place a buy order only if the total buy quantity is greater than the total sell quantity
-            execute_order(exchange, symbol, 'buy', trade_amount, buy_price, SLIPPAGE_PERCENT, TRANSACTION_FEE_PERCENT)
-        elif signal == 'sell' and total_sell_quantity > total_buy_quantity:
-            # Place a sell order only if the total sell quantity is greater than the total buy quantity
-            execute_order(exchange, symbol, 'sell', trade_amount, sell_price, SLIPPAGE_PERCENT, TRANSACTION_FEE_PERCENT)
+    # Calculate slippage and transaction fee-adjusted buy and sell prices
+    buy_price = ask_price * (1 + (SLIPPAGE_PERCENT + TRANSACTION_FEE_PERCENT) / 100)
+    sell_price = bid_price * (1 - (SLIPPAGE_PERCENT + TRANSACTION_FEE_PERCENT) / 100)
 
-        time.sleep(60)  # Wait for 1 minute before the next iteration
+    # Execute trades based on the trading strategy and market depth
+    if signal == 'buy' and total_buy_quantity > total_sell_quantity:
+        # Place a buy order only if the total buy quantity is greater than the total sell quantity
+        # execute_order(exchange, symbol, 'buy', trade_amount, buy_price, SLIPPAGE_PERCENT, TRANSACTION_FEE_PERCENT)
+        print(f"buy {symbol} with {trade_amount} at {buy_price}")
+    elif signal == 'sell' and total_sell_quantity > total_buy_quantity:
+        # Place a sell order only if the total sell quantity is greater than the total buy quantity
+        # execute_order(exchange, symbol, 'sell', trade_amount, sell_price, SLIPPAGE_PERCENT, TRANSACTION_FEE_PERCENT)
+        print(f"sell {symbol} with {trade_amount} at {sell_price}")
+
+    # Wait for 1 minute before the next iteration
