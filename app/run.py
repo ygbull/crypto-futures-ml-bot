@@ -1,6 +1,8 @@
 import ccxt
-# from lib import *
-from core import *
+
+
+from app.core import *
+from app.lib import *
 import sys
 
 # print(sys.argv[1:])
@@ -24,7 +26,7 @@ if __name__ == '__main__':
     print(usdt_pairs)  # This will display all available trading pairs with USDT as the quote currency
 
     short_ma_period = 10
-    long_ma_period = 30
+    long_ma_period = 1000
     trade_amount = 0.1  # The amount of cryptocurrency to buy/sell in each trade
 
     while True:

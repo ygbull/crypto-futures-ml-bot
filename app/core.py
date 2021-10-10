@@ -41,14 +41,14 @@ def execute_order(exchange, symbol, side, quantity, price, SLIPPAGE_PERCENT, TRA
 
 def run_trading_bot(exchange, symbol, short_ma_period, long_ma_period, trade_amount, SLIPPAGE_PERCENT,
                     TRANSACTION_FEE_PERCENT):
-    # Get current market data
+    # Get current market raw
     ask_price, bid_price = get_ticker(exchange, symbol)
     order_book = get_order_book(exchange, symbol)
 
     if not ask_price or not bid_price:
         return
 
-    # Implement your trading strategy using the market data and order book
+    # Implement your trading strategy using the market raw and order book
     signal = moving_average_crossover_strategy(exchange, symbol, short_ma_period, long_ma_period)
 
     # Calculate the market depth at a specified percentage (e.g., 10%)
