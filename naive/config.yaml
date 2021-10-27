@@ -1,0 +1,7 @@
+percent: 1
+fee:  0.1
+
+pairs:
+  - BTC/USDT
+  - ETH/USDT
+  - BNB/USDT

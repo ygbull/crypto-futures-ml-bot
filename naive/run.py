@@ -1,0 +1,42 @@
+import time
+
+import ccxt
+import yaml
+from util.crawl import *
+# from app.lib import *
+import sys
+
+with open("config.yaml", "r") as stream:
+    try:
+        config = yaml.safe_load(stream)
+        # print(yaml.safe_load(stream))
+    except yaml.YAMLError as exc:
+        print(exc)
+
+# print(sys.argv[1:])
+api = sys.argv[1:]
+
+exchange_name = 'binance'  # Replace with your exchange of choice
+exchange = ccxt.binance({
+    'apiKey': api[0],
+    'secret': api[1],
+})
+
+status_dict = {pair: True for pair in config["pairs"]}
+init_price = {pair: get_price(exchange, pair) for pair in config["pairs"]}
+
+while True:
+
+    time.sleep(60)
+
+    for pair in config["pairs"]:
+        trade = over_threshold(
+            init_price[pair],
+            get_price(exchange, pair),
+            config["percent"],
+            status_dict[pair]
+        )
+
+        if trade:
+            print("buy") if status_dict[pair] else print("sell")
+            print(f"Pair: {pair}, Init: {init_price[pair]}, price: {get_price(exchange, pair)}")
