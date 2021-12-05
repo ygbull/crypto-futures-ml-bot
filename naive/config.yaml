@@ -1,7 +1,9 @@
-percent: 0.15
+percent: 0.01
 fee:  0.1
+amount: 10
 
 pairs:
   - BTC/USDT
   - ETH/USDT
   - BNB/USDT
+  - XNO/USDT
