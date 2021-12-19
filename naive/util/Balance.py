@@ -1,35 +1,6 @@
 import datetime
 
 
-def get_price(exchange, symbol):
-    ticker = exchange.fetch_ticker(symbol)
-    price_usdt = (float(ticker['ask']) + float(ticker['bid'])) / 2
-    return price_usdt
-
-
-# get_quantity(amount: amount in config, price: current price): number
-def get_quantity(amount, price):
-    quantity = amount / price
-    return round(quantity, 8)
-
-
-# def get_price2(exchange, symbol):
-
-
-def over_threshold(init_price, cur_price, percent, status):
-    percent_change = ((cur_price - init_price) / init_price) * 100
-
-    if status:  # buy
-        percent_change *= -1  # reserve
-
-    return percent_change > percent
-
-
-def cancel_all(exchange, symbol):
-    exchange.cancel_all_orders(symbol)
-    exchange.cancel_all_orders(symbol=symbol, params={'untriggered': True})
-
-
 class Balance:
 
     def __init__(self, exchange):
@@ -60,7 +31,7 @@ class Balance:
         available = self.get_available(coin)
         return available >= quantity
 
-    def is_empty(self, pair):   # return true is its zero
+    def is_empty(self, pair):  # return true is its zero
         coin = pair.replace('/USDT', '')
         available = self.get_available(coin)
         return available == 0
