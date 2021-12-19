@@ -1,10 +1,7 @@
 import time
-
+import sys
 import yaml
 from naive.util.Exchange import Exchange
-from util.Balance import Balance
-from util.transaction import start_transaction
-import sys
 
 if __name__ == '__main__':
     with open("config.yaml", "r") as stream:
