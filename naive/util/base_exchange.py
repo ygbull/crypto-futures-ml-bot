@@ -16,13 +16,13 @@ class base_exchange:
         return self.exchange
 
     # get_price(symbol: "BTC/USDT"): number
-    def get_price(self, symbol):    # get the price of a coin
+    def get_price(self, symbol):  # get the price of a coin
         ticker = self.exchange.fetch_ticker(symbol)
         price_usdt = (float(ticker['ask']) + float(ticker['bid'])) / 2
         return price_usdt
 
     # cancel_all(symbol: str): void
-    def cancel_all(self, symbol):   # cancel all undergoing transaction
+    def cancel_all(self, symbol):  # cancel all undergoing transaction
         self.exchange.cancel_all_orders(symbol)
         self.exchange.cancel_all_orders(symbol=symbol, params={'untriggered': True})
 
