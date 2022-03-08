@@ -40,7 +40,7 @@ class Balance:
     def show(self):
         cur_balance = self.__get_balance__()  # get current balance
 
-        if cur_balance == self.balance:  # balance hasn't change from last update
+        if cur_balance == self.balance:  # balance hasn't changed from last update
             return
 
         current_time = datetime.datetime.now()
