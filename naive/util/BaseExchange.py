@@ -4,7 +4,7 @@ import ccxt
 from naive.util.Balance import Balance
 
 
-class base_exchange:
+class BaseExchange:
 
     def __init__(self, api):
         self._api = api

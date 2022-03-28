@@ -1,10 +1,10 @@
 import time
 import ccxt
 from naive.util.helper import *
-from naive.util.base_exchange import base_exchange
+from naive.util.BaseExchange import BaseExchange
 
 
-class Exchange(base_exchange):
+class Exchange(BaseExchange):
 
     # reload(): void
     def reload(self):  # refresh the exchange after some error occur
@@ -53,9 +53,9 @@ class Exchange(base_exchange):
             return
 
         # successfully traded
-        print(f"{option} {pair} | Price: {price} | Quantity: {amount} | Init: {self._init_price[pair]}")
+        print(f"{option} {pair} | Price: {price} | Quantity= {amount} | Init: {self._init_price[pair]}")
 
-        self._init_price[pair] = self.get_price(pair)  # update initial price after a successful transaction
+        self._init_price[pair] = price  # update initial price after a successful transaction
         self._status_dict[pair] = not self._status_dict[pair]  # update buy to sell or sell to buy
 
     # start(configuration: dict)
