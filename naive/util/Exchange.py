@@ -29,7 +29,7 @@ class Exchange(BaseExchange):
             return
 
         if not self._balance.is_enough(coin, amount):  # check if there's enough balance for the coin
-            print(f"Not enough balance for {coin} with {amount}")
+            print(f"{pair}: Not enough balance for {coin} with {amount}")
             return
 
         price = self.get_price(pair)  # update the latest price of the coin
@@ -73,6 +73,8 @@ class Exchange(BaseExchange):
                 trend = False
                 if self._trade_dict[pair]:  # should trade from the last time
                     trend = desire_trend(self._prev_price[pair], price, self._status_dict[pair])
+
+                self._prev_price[pair] = price  # update previous price
 
                 trade = over_threshold(
                     self._init_price[pair],  # initial price of the coin
