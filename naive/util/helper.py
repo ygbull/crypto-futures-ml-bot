@@ -5,7 +5,7 @@ def get_quantity(amount, price):
 
 
 def desire_trend(prev_price, cur_price, status):  # status: true -> buy, false -> sell
-    return prev_price <= cur_price if status else prev_price >= cur_price
+    return prev_price < cur_price if status else prev_price > cur_price
 
 
 def over_threshold(init_price, cur_price, percent, status):

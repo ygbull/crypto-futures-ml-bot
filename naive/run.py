@@ -11,7 +11,6 @@ if __name__ == '__main__':
         with open("config.yaml", "r") as stream:
             try:
                 config = yaml.safe_load(stream)
-                # print(yaml.safe_load(stream))
             except yaml.YAMLError as exc:
                 print(exc)
 
