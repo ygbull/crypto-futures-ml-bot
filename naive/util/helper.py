@@ -1,6 +1,14 @@
 # get_quantity(amount: amount in config, price: current price): number
 def get_quantity(amount, price):
     quantity = amount / price
+
+    while True:
+        if quantity * price > 10:
+            break
+        if quantity * price < 9:
+            break
+        quantity += 0.1**8
+
     return round(quantity, 8)
 
 
