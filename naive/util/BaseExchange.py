@@ -25,9 +25,12 @@ class BaseExchange:
 
     # get_price(symbol: "BTC/USDT"): number
     def get_price(self, symbol):  # get the price of a coin
-        ticker = self._exchange.fetch_ticker(symbol)
-        price_usdt = (float(ticker['ask']) + float(ticker['bid'])) / 2
-        return price_usdt
+        try:
+            ticker = self._exchange.fetch_ticker(symbol)
+            price_usdt = (float(ticker['ask']) + float(ticker['bid'])) / 2
+            return price_usdt
+        except Exception as e:
+            print(f"An error occurred: {e}")
 
     # cancel(symbol: str): void
     def _cancel(self, symbol):  # cancel all undergoing transaction
