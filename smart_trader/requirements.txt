@@ -5,6 +5,7 @@ aiosignal==1.4.0
 asyncio==4.0.0
 attrs==25.4.0
 ccxt==4.5.29
+ccxtpro==1.0.1
 certifi==2025.11.12
 cffi==2.0.0
 charset-normalizer==3.4.4
@@ -36,4 +37,5 @@ typing_extensions==4.15.0
 tzdata==2025.3
 urllib3==2.6.2
 wheel==0.45.1
+xgboost==3.1.2
 yarl==1.22.0

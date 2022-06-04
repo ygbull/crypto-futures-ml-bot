@@ -3,37 +3,73 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-API_KEY = os.getenv('BINANCE_API_KEY')
-API_SECRET = os.getenv('BINANCE_SECRET')
+# ===== Exchange =====
+API_KEY = os.getenv("BINANCE_API_KEY", "")
+API_SECRET = os.getenv("BINANCE_SECRET", "")
+
+EXCHANGE_ID = "binance"
+DEFAULT_MARKET_TYPE = "spot"  # "spot" or "future" (perps)
 
 SYMBOLS = [
-    'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT',
-    'DOGE/USDT', 'XRP/USDT', 'ADA/USDT', 'AVAX/USDT',
-    'LINK/USDT', 'LTC/USDT', 'PEPE/USDT', 'SHIB/USDT'
+    "BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT",
+    "DOGE/USDT", "XRP/USDT", "ADA/USDT", "AVAX/USDT",
+    "LINK/USDT", "LTC/USDT", "PEPE/USDT", "SHIB/USDT",
 ]
 
-# UPGRADE 1: Switch to 15m for faster, more accurate signals
-# (Replaces '1h' to avoid being too slow)
-TIMEFRAME = '15m'
+TIMEFRAME = "15m"
 
-# --- MONEY MANAGEMENT ---
-# If True: The bot uses 99% of your available USDT for every buy (Compound Growth).
-# If False: The bot uses the fixed TRADE_AMOUNT_USDT amount (Safer testing).
-USE_ALL_BALANCE = False  # <--- Change to True when you want to go "All In"
+# ===== Label / Horizon =====
+H = 12  # horizon in bars (12 bars on 15m = 3 hours)
+# fee per side (fraction). Example 0.001 = 0.1%
+FEE_PER_SIDE = 0.001
+# slippage model: s_t = alpha * ATR_t / Close_t
+SLIPPAGE_ALPHA = 0.30
 
-TRADE_AMOUNT_USDT = 50.0
-
-# --- ML SETTINGS ---
-# UPGRADE 2: Increase memory to 1 Year of 15m data
-# Calculation: 4 candles/hour * 24 hours * 365 days = 35,040
+# ===== Training =====
 TRAINING_DATA_LIMIT = 35000
+MIN_TRAIN_ROWS = 5000
 
-ML_CONFIDENCE_THRESHOLD = 0.65
+# walk-forward splits (fractions of usable rows)
+TRAIN_FRAC = 0.70
+VAL_FRAC = 0.15
+TEST_FRAC = 0.15
 
-# --- LEGACY RISK SETTINGS ---
-# (Note: These are mostly replaced by the dynamic ATR Trailing Stop in main.py,
-# but kept here for reference or future fallback logic).
-STOP_LOSS_PCT = 0.02
-TAKE_PROFIT_PCT = 0.04
+EMBARGO = H  # >= H recommended
 
-COMMISSION_RATE = 0.001
+# ===== XGBoost =====
+XGB_PARAMS = dict(
+    n_estimators=1200,
+    learning_rate=0.03,
+    max_depth=5,
+    subsample=0.8,
+    colsample_bytree=0.8,
+    min_child_weight=20,
+    reg_lambda=2.0,
+    reg_alpha=0.0,
+    gamma=0.0,
+    objective="binary:logistic",
+    eval_metric="logloss",
+    tree_method="hist",
+    random_state=42,
+)
+
+# ===== Trading / Thresholds =====
+# Hysteresis
+TAU_IN = 0.65
+TAU_OUT = 0.58
+# no-trade zone (optional)
+NO_TRADE_LO = 0.48
+NO_TRADE_HI = 0.58
+
+# cooldown to reduce flip-flop
+COOLDOWN_BARS = min(H, 12)
+
+# Risk sizing (paper / live)
+USE_ALL_BALANCE = False
+TRADE_AMOUNT_USDT = 50.0
+EQUITY_RISK_FRACTION = 0.01  # for ATR sizing if you enable it later
+
+# ===== Runtime =====
+POLL_SECONDS = 60
+MODEL_DIR = "models"
+LOG_DIR = "logs"
