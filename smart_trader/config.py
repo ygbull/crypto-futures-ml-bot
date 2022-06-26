@@ -16,10 +16,10 @@ SYMBOLS = [
     "LINK/USDT", "LTC/USDT", "PEPE/USDT", "SHIB/USDT",
 ]
 
-TIMEFRAME = "15m"
+TIMEFRAME = "1h"
 
 # ===== Label / Horizon =====
-H = 12  # horizon in bars (12 bars on 15m = 3 hours)
+H = 24  # horizon in bars (12 bars on 15m = 3 hours)
 # fee per side (fraction). Example 0.001 = 0.1%
 FEE_PER_SIDE = 0.001
 # slippage model: s_t = alpha * ATR_t / Close_t
