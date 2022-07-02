@@ -8,33 +8,36 @@ API_KEY = os.getenv("BINANCE_API_KEY", "")
 API_SECRET = os.getenv("BINANCE_SECRET", "")
 
 EXCHANGE_ID = "binance"
-DEFAULT_MARKET_TYPE = "spot"  # "spot" or "future" (perps)
+DEFAULT_MARKET_TYPE = "future"
 
 SYMBOLS = [
     "BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT",
     "DOGE/USDT", "XRP/USDT", "ADA/USDT", "AVAX/USDT",
-    "LINK/USDT", "LTC/USDT", "PEPE/USDT", "SHIB/USDT",
+    "LINK/USDT", "LTC/USDT",
 ]
 
 TIMEFRAME = "1h"
 
 # ===== Label / Horizon =====
-H = 24  # horizon in bars (12 bars on 15m = 3 hours)
-# fee per side (fraction). Example 0.001 = 0.1%
-FEE_PER_SIDE = 0.001
-# slippage model: s_t = alpha * ATR_t / Close_t
-SLIPPAGE_ALPHA = 0.30
+H = 24
+
+# ===== FEE STRUCTURE (Binance Futures Standard) =====
+FEE_MAKER = 0.0002  # 0.02% (Entry)
+FEE_TAKER = 0.0005  # 0.05% (Exit/Stop Loss)
+
+# Slippage: Assume near-zero for Maker entry, but keep small buffer
+SLIPPAGE_ALPHA = 0.05
 
 # ===== Training =====
 TRAINING_DATA_LIMIT = 35000
 MIN_TRAIN_ROWS = 5000
 
-# walk-forward splits (fractions of usable rows)
+# walk-forward splits
 TRAIN_FRAC = 0.70
 VAL_FRAC = 0.15
 TEST_FRAC = 0.15
 
-EMBARGO = H  # >= H recommended
+EMBARGO = H
 
 # ===== XGBoost =====
 XGB_PARAMS = dict(
@@ -54,20 +57,16 @@ XGB_PARAMS = dict(
 )
 
 # ===== Trading / Thresholds =====
-# Hysteresis
-TAU_IN = 0.65
-TAU_OUT = 0.58
-# no-trade zone (optional)
+TAU_IN = 0.55  # Lowered slightly since 1H signal is stronger
+TAU_OUT = 0.50
 NO_TRADE_LO = 0.48
-NO_TRADE_HI = 0.58
+NO_TRADE_HI = 0.52
 
-# cooldown to reduce flip-flop
 COOLDOWN_BARS = min(H, 12)
 
-# Risk sizing (paper / live)
 USE_ALL_BALANCE = False
 TRADE_AMOUNT_USDT = 50.0
-EQUITY_RISK_FRACTION = 0.01  # for ATR sizing if you enable it later
+EQUITY_RISK_FRACTION = 0.01
 
 # ===== Runtime =====
 POLL_SECONDS = 60

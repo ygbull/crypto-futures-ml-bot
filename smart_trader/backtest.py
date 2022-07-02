@@ -14,7 +14,8 @@ def backtest_fixed_horizon(
         ds: pd.DataFrame,
         prob: np.ndarray,
         H: int,
-        fee_per_side: float,
+        fee_entry: float,
+        fee_exit: float,
         slippage_alpha: float,
         tau_in: float,
         tau_out: float,
@@ -32,9 +33,8 @@ def backtest_fixed_horizon(
     cooldown = 0
     trades = []
 
-    # use same cost model as label (conservative)
-    s_t = slippage_alpha * (ds["atr14"] / ds["close"])
-    b_t = 2.0 * fee_per_side + s_t
+    # Dynamic slippage model
+    s_t_series = slippage_alpha * (ds["atr14"] / ds["close"])
 
     i = 0
     while i < n - (1 + H):
@@ -55,11 +55,23 @@ def backtest_fixed_horizon(
                 entry_i = i + 1
                 exit_i = i + 1 + H
 
-                entry = float(ds.loc[entry_i, "open"])
-                exitp = float(ds.loc[exit_i, "open"])
+                entry_price = float(ds.loc[entry_i, "open"])
+                exit_price = float(ds.loc[exit_i, "open"])
 
-                gross_r = (exitp / entry) - 1.0
-                net_r = gross_r - float(b_t.iloc[i])
+                # --- COST CALCULATION ---
+                # 1. Entry Cost (Maker)
+                cost_entry = fee_entry
+
+                # 2. Exit Cost (Taker) + Slippage
+                # We assume slippage mostly impacts the Market Exit
+                current_slippage = float(s_t_series.iloc[exit_i])
+                cost_exit = fee_exit + current_slippage
+
+                # Gross Return
+                gross_r = (exit_price / entry_price) - 1.0
+
+                # Net Return = Gross - (EntryCost + ExitCost)
+                net_r = gross_r - (cost_entry + cost_exit)
 
                 trades.append({
                     "t": str(ds.loc[i, "timestamp"]),
@@ -70,14 +82,10 @@ def backtest_fixed_horizon(
                     "net_r": net_r,
                 })
 
-                in_pos = False  # fixed-horizon closes immediately in simulation
+                in_pos = False
                 cooldown = cooldown_bars
-                i = exit_i  # jump to exit
+                i = exit_i
                 continue
-
-        else:
-            # In this fixed-horizon sim we don't maintain in_pos across bars.
-            pass
 
         i += 1
 
@@ -88,6 +96,7 @@ def backtest_fixed_horizon(
             "avg_net_r": 0.0,
             "win_rate": 0.0,
             "profit_factor": float("nan"),
+            "n_trades": 0,
         }
 
     net_rs = np.array([t["net_r"] for t in trades], dtype=float)
@@ -124,21 +133,30 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
         return
 
     df_feat, feature_cols = add_features(df, btc_df=btc_df if symbol != "BTC/USDT" else None)
-    ds = add_entry_aligned_labels_fixed_horizon(df_feat, config.H, config.FEE_PER_SIDE, config.SLIPPAGE_ALPHA)
+
+    # PASS NEW SPLIT FEES TO LABEL GEN
+    ds = add_entry_aligned_labels_fixed_horizon(
+        df_feat,
+        config.H,
+        config.FEE_MAKER,
+        config.FEE_TAKER,
+        config.SLIPPAGE_ALPHA
+    )
 
     X = ds[feature_cols].astype(float)
     prob = model.predict_proba(X)[:, 1]
 
-    # evaluate on the last TEST_FRAC portion for realism
     n = len(ds)
     test_start = int(n * (config.TRAIN_FRAC + config.VAL_FRAC))
     ds_test = ds.iloc[test_start:].reset_index(drop=True)
     prob_test = prob[test_start:]
 
+    # PASS NEW SPLIT FEES TO BACKTEST
     res = backtest_fixed_horizon(
         ds_test, prob_test,
         H=config.H,
-        fee_per_side=config.FEE_PER_SIDE,
+        fee_entry=config.FEE_MAKER,
+        fee_exit=config.FEE_TAKER,
         slippage_alpha=config.SLIPPAGE_ALPHA,
         tau_in=config.TAU_IN,
         tau_out=config.TAU_OUT,
@@ -157,7 +175,6 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
 async def main():
     ensure_dir(config.MODEL_DIR)
     exec_ = AsyncExecutor(config.EXCHANGE_ID, config.API_KEY, config.API_SECRET, config.DEFAULT_MARKET_TYPE)
-
     btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
 
     try:

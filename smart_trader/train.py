@@ -94,7 +94,8 @@ async def train_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame |
     ds = add_entry_aligned_labels_fixed_horizon(
         df_feat,
         H=config.H,
-        fee_per_side=config.FEE_PER_SIDE,
+        fee_entry=config.FEE_MAKER,
+        fee_exit=config.FEE_TAKER,
         slippage_alpha=config.SLIPPAGE_ALPHA,
     )
 
@@ -106,7 +107,7 @@ async def train_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame |
     y = ds["y"].astype(int)
 
     pos = float(y.mean())
-    print(f"Label positive rate: {pos:.2%} (H={config.H}, fees={config.FEE_PER_SIDE}, alpha={config.SLIPPAGE_ALPHA})")
+    print(f"Label positive rate: {pos:.2%} (H={config.H}, fees={config.FEE_MAKER}+{config.FEE_TAKER})")
 
     n = len(ds)
     train_end, val_end, test_end = walk_forward_indices(n, config.TRAIN_FRAC, config.VAL_FRAC, config.TEST_FRAC)
