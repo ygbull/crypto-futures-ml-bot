@@ -5,7 +5,8 @@ from typing import Tuple, List, Optional
 
 
 def _safe_logret(a: pd.Series) -> pd.Series:
-    return np.log(a / a.shift(1))
+    # Use fill_value or replace 0 to avoid infs if price doesn't move
+    return np.log(a / a.shift(1).replace(0, np.nan))
 
 
 def add_features(
@@ -32,7 +33,7 @@ def add_features(
     d["range_hl"] = (d["high"] - d["low"]) / d["close"]
     d["body_co"] = (d["close"] - d["open"]) / d["open"]
 
-    # --- TA indicators (pandas_ta uses past data, but we still dropna) ---
+    # --- TA indicators ---
     d["atr14"] = ta.atr(d["high"], d["low"], d["close"], length=14)
     d["rsi7"] = ta.rsi(d["close"], length=7)
     d["rsi14"] = ta.rsi(d["close"], length=14)
@@ -55,7 +56,6 @@ def add_features(
 
     macd = ta.macd(d["close"], fast=12, slow=26, signal=9)
     if macd is not None and not macd.empty:
-        # typical columns: MACD_12_26_9, MACDs_12_26_9, MACDh_12_26_9
         d["macd"] = macd.iloc[:, 0]
         d["macd_sig"] = macd.iloc[:, 1]
         d["macd_hist"] = macd.iloc[:, 2]
@@ -66,7 +66,6 @@ def add_features(
 
     adx = ta.adx(d["high"], d["low"], d["close"], length=14)
     if adx is not None and not adx.empty:
-        # typical columns: ADX_14, DMP_14, DMN_14
         d["adx14"] = adx.iloc[:, 0]
     else:
         d["adx14"] = np.nan
@@ -77,7 +76,7 @@ def add_features(
         vstd = d["volume"].rolling(n).std(ddof=0)
         d[f"vol_z_{n}"] = (d["volume"] - vmean) / (vstd.replace(0, np.nan))
 
-    # OBV slope (simple)
+    # OBV slope
     obv = ta.obv(d["close"], d["volume"])
     d["obv"] = obv
     d["obv_chg"] = obv.diff()
@@ -85,27 +84,20 @@ def add_features(
     # --- regime ---
     d["trendiness"] = (d["ema20_50"].abs()) / d["atr14"]
 
-    # volatility percentile (rolling rank)
+    # volatility percentile
     vol96 = d["r1_vol_96"]
     d["vol_regime_pct"] = vol96.rolling(384).apply(
         lambda x: pd.Series(x).rank(pct=True).iloc[-1],
         raw=False
     )
 
-    # --- normalize some distances by ATR ---
+    # --- normalize distances ---
     d["ema20_50_atr"] = d["ema20_50"] / d["atr14"]
     d["px_ema50_atr"] = (d["close"] - d["ema50"]) / d["atr14"]
 
-    # --- BTC context (aligned by timestamp) ---
-    if btc_df is not None and not btc_df.empty:
-        btc = btc_df[["timestamp", "close"]].copy().sort_values("timestamp")
-        btc["btc_r1"] = _safe_logret(btc["close"])
-        btc["btc_r12"] = np.log(btc["close"] / btc["close"].shift(12))
-        btc["btc_vol_96"] = btc["btc_r1"].rolling(96).std(ddof=0)
-        btc = btc[["timestamp", "btc_r1", "btc_r12", "btc_vol_96"]]
+    # MARKET CONTEXT (BTC Merge)
 
-        d = d.merge(btc, on="timestamp", how="left")
-
+    # We define the list of original features first
     feature_cols = [
         # returns/vol
         "r1", "r3", "r6", "r12", "r24",
@@ -127,9 +119,47 @@ def add_features(
         "ema20_50_atr", "px_ema50_atr",
     ]
 
+    # Merge BTC
     if btc_df is not None and not btc_df.empty:
-        feature_cols += ["btc_r1", "btc_r12", "btc_vol_96"]
+        # Prepare BTC
+        btc = btc_df[["timestamp", "close", "volume"]].copy().sort_values("timestamp")
+        btc = btc.rename(columns={"close": "btc_close", "volume": "btc_volume"})
+
+        btc["btc_r1"] = _safe_logret(btc["btc_close"])
+        btc["btc_r12"] = np.log(btc["btc_close"] / btc["btc_close"].shift(12))
+        btc["btc_vol_96"] = btc["btc_r1"].rolling(96).std(ddof=0)
+
+        # Merge
+        d = d.merge(btc[["timestamp", "btc_close", "btc_volume", "btc_r1", "btc_r12", "btc_vol_96"]],
+                    on="timestamp", how="left")
+
+        #  CORRELATION & BETA ---
+
+        # 1. Relative Strength (Alpha)
+        # Is coin moving UP while BTC is FLAT?
+        d["rel_r1"] = d["r1"] - d["btc_r1"]
+
+        # 2. Rolling Correlation (30 bars = 30 hours)
+        # 1.0 = Follower, 0.0 = Leader/Decoupled
+        d["corr_btc_30"] = d["r1"].rolling(30).corr(d["btc_r1"])
+
+        # 3. Beta (Volatility relative to BTC)
+        # Beta > 1.5 means "High Octane" coin
+        d["beta_btc_30"] = d["r1"].rolling(30).cov(d["btc_r1"]) / d["btc_r1"].rolling(30).var()
+
+        # 4. Volume Divergence
+        # (Coin Vol Change) - (BTC Vol Change)
+        coin_vol_chg = d["volume"] / d["volume"].shift(1).replace(0, np.nan)
+        btc_vol_chg = d["btc_volume"] / d["btc_volume"].shift(1).replace(0, np.nan)
+        d["vol_divergence"] = coin_vol_chg - btc_vol_chg
+
+        # Add Original BTC context features + NEW ones
+        feature_cols += [
+            "btc_r1", "btc_r12", "btc_vol_96",  # Original context
+            "rel_r1", "corr_btc_30", "beta_btc_30", "vol_divergence"  # NEW
+        ]
 
     d = d.replace([np.inf, -np.inf], np.nan)
     d = d.dropna(subset=feature_cols).reset_index(drop=True)
+
     return d, feature_cols
