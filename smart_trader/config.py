@@ -20,6 +20,8 @@ TIMEFRAME = "1h"
 
 # ===== Label / Horizon =====
 H = 24
+SL_MULT = 1.5  # (1.5 to 2.5)
+TP_MULT = 3.0  # (2 to 4)
 
 # ===== FEE STRUCTURE (Binance Futures Standard) =====
 FEE_MAKER = 0.0002  # 0.02% (Entry)
