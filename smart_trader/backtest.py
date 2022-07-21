@@ -57,6 +57,15 @@ def backtest_triple_barrier_aligned(
                 i += 1
                 continue  # Skip trade, market is too choppy
 
+            # Trend Direction (EMA 200)
+            if config.USE_EMA_FILTER:
+                current_close = float(ds.loc[i, "close"])
+                current_ema200 = float(ds.loc[i, "ema200"])
+                # If EMA is NaN (start of data), skip or allow. Usually skip.
+                if np.isnan(current_ema200) or current_close < current_ema200:
+                    i += 1
+                    continue
+
             # ENTRY SIGNAL
             if p >= tau_in:
                 # Align perfectly with Label Logic
