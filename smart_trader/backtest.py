@@ -50,6 +50,13 @@ def backtest_triple_barrier_aligned(
                 i += 1
                 continue
 
+            # Check if trend is strong enough
+            # We use .get to be safe if adx14 is missing (though dropna should handle it)
+            current_adx = float(ds.loc[i, "adx14"])
+            if current_adx < config.MIN_ADX:
+                i += 1
+                continue  # Skip trade, market is too choppy
+
             # ENTRY SIGNAL
             if p >= tau_in:
                 # Align perfectly with Label Logic
@@ -100,10 +107,9 @@ def backtest_triple_barrier_aligned(
                         exit_reason = "FORCE"
 
                 # COSTS (Conservative Taker Entry)
-                cost_entry = fee_entry  # Now using FEE_TAKER from config
+                cost_entry = fee_entry
 
                 # Exit Costs
-                # TP = Maker, SL/Time = Taker
                 exit_slippage = float(slippage_series.iloc[exit_i]) if exit_i < n else 0.0
 
                 if exit_reason == "TP":
@@ -172,13 +178,12 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
 
     df_feat, feature_cols = add_features(df, btc_df=btc_df if symbol != "BTC/USDT" else None)
 
-    # CRITICAL FIX: Generate the exact same dataset used in Training logic
     ds = add_triple_barrier_labels(
         df_feat,
         config.H,
-        config.FEE_ENTRY,  # taker entry
-        config.FEE_EXIT,  # taker exit (SL/TIME)
-        config.FEE_MAKER,  # maker exit (TP)
+        config.FEE_ENTRY,
+        config.FEE_EXIT,
+        config.FEE_MAKER,
         config.SLIPPAGE_ALPHA,
         config.SL_MULT,
         config.TP_MULT
@@ -196,9 +201,9 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
     res = backtest_triple_barrier_aligned(
         ds_test, prob_test,
         H=config.H,
-        fee_entry=config.FEE_ENTRY,  # Taker
-        fee_exit=config.FEE_EXIT,  # Taker
-        fee_maker=config.FEE_MAKER,  # Maker (for TP)
+        fee_entry=config.FEE_ENTRY,
+        fee_exit=config.FEE_EXIT,
+        fee_maker=config.FEE_MAKER,
         slippage_alpha=config.SLIPPAGE_ALPHA,
         tau_in=config.TAU_IN,
         sl_mult=config.SL_MULT,
@@ -222,7 +227,7 @@ async def main():
     btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
 
     try:
-        print(f"\n=== Triple Barrier Backtest (Aligned Labels + Taker Entry) ===")
+        print(f"\n=== Triple Barrier Backtest (Aligned + Regime Filter ADX>{config.MIN_ADX}) ===")
         for s in config.SYMBOLS:
             await run_symbol(s, exec_, btc_df=btc_df)
     finally:
