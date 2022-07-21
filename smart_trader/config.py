@@ -20,12 +20,15 @@ TIMEFRAME = "1h"
 
 # ===== Label / Horizon =====
 H = 24
-SL_MULT = 1.5  # (1.5 to 2.5)
-TP_MULT = 3.0  # (2 to 4)
+SL_MULT = 2  # (1.5 to 2.5)
+TP_MULT = 4  # (2 to 4)
 
 # ===== FEE STRUCTURE (Binance Futures Standard) =====
 FEE_MAKER = 0.0002  # 0.02% (Entry)
 FEE_TAKER = 0.0005  # 0.05% (Exit/Stop Loss)
+
+FEE_ENTRY = FEE_TAKER
+FEE_EXIT = FEE_TAKER
 
 # Slippage: Assume near-zero for Maker entry, but keep small buffer
 SLIPPAGE_ALPHA = 0.05

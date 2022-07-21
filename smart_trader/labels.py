@@ -1,40 +1,119 @@
 import numpy as np
 import pandas as pd
-from typing import Tuple
 
 
-def add_entry_aligned_labels_fixed_horizon(
+def add_triple_barrier_labels(
         df_feat: pd.DataFrame,
         H: int,
-        fee_entry: float,
-        fee_exit: float,
+        fee_entry: float,  # Usually Taker (Market Entry)
+        fee_exit: float,  # Usually Taker (Stop Loss / Time Exit)
+        fee_maker: float,  # <--- NEW: Maker (Take Profit Limit Exit)
         slippage_alpha: float,
+        sl_mult: float,
+        tp_mult: float
 ) -> pd.DataFrame:
     """
-    Label y_t uses entry at O_{t+1} and exit at O_{t+1+H}.
+    Advanced Labeling:
+    Simulates the EXACT Triple Barrier execution (SL/TP/Time) for every row.
 
-    Cost Model:
-      - Entry Fee (Maker)
-      - Exit Fee (Taker) -> conservative assumption for fixed-time exit
-      - Slippage (on exit mostly)
+    y = 1 if the strategy ends in profit > 0
+    y = 0 otherwise
     """
     d = df_feat.copy()
+    n = len(d)
 
-    entry = d["open"].shift(-1)
-    exitp = d["open"].shift(-(1 + H))
+    # Pre-calculate arrays for speed
+    open_arr = d["open"].values
+    high_arr = d["high"].values
+    low_arr = d["low"].values
+    close_arr = d["close"].values
+    atr_arr = d["atr14"].values
 
-    forward_r = (exitp / entry) - 1.0
+    # Pre-calculate slippage factor: alpha * (ATR / Close)
+    # We use this to estimate slippage at the exit bar
+    slippage_factor = slippage_alpha * (d["atr14"] / d["close"])
+    slippage_arr = slippage_factor.values
 
-    # Cost = Entry Fee + Exit Fee + Slippage
-    # Slippage modeled as dynamic based on volatility
-    s_t = slippage_alpha * (d["atr14"] / d["close"])
+    labels = []
 
-    # Total Hurdle rate
-    b_t = fee_entry + fee_exit + s_t
+    # Loop because path-dependence (SL/TP) cannot be vectorized easily
+    for i in range(n - (H + 1)):
+        # 1. Decision at t (row i) -> Entry at Open(t+1)
+        entry_idx = i + 1
+        entry_price = open_arr[entry_idx]
 
-    d["forward_r"] = forward_r
-    d["b_t"] = b_t
-    d["y"] = (forward_r > b_t).astype(int)
+        # Use ATR at decision time (row i) to define barriers
+        decision_atr = atr_arr[i]
 
-    d = d.dropna(subset=["forward_r", "b_t", "y"]).reset_index(drop=True)
+        sl_price = entry_price - (decision_atr * sl_mult)
+        tp_price = entry_price + (decision_atr * tp_mult)
+
+        exit_price = 0.0
+        exit_idx = -1
+        reason = "TIME"
+
+        # 3. Scan forward H bars
+        for k in range(H):
+            curr = entry_idx + k
+            if curr >= n: break
+
+            c_low = low_arr[curr]
+            c_high = high_arr[curr]
+
+            # Conservative Order: Check SL first
+            if c_low <= sl_price:
+                exit_price = sl_price
+                exit_idx = curr
+                reason = "SL"
+                break
+
+            # Then Check TP
+            if c_high >= tp_price:
+                exit_price = tp_price
+                exit_idx = curr
+                reason = "TP"
+                break
+
+        # 4. Time Exit (if no barrier hit)
+        if reason == "TIME":
+            exit_idx = entry_idx + H
+            if exit_idx < n:
+                exit_price = open_arr[exit_idx]
+            else:
+                exit_price = close_arr[n - 1]
+
+        # 5. Calculate Cost
+        # Entry is TAKER (Market Buy)
+        cost_entry = fee_entry
+
+        # Exit Cost logic
+        if reason == "TP":
+            # TP is a Limit Order -> Maker Fee
+            cost_exit = fee_maker
+            s_exit = 0.0  # No slippage on limit order fill
+        else:
+            # SL or Time is Market Order -> Taker Fee
+            cost_exit = fee_exit
+            # Slippage depends on volatility at EXIT time
+            s_exit = slippage_arr[exit_idx] if exit_idx < n else 0.0
+
+        total_cost = cost_entry + cost_exit + s_exit
+
+        # 6. Net Return
+        gross_r = (exit_price / entry_price) - 1.0
+        net_r = gross_r - total_cost
+
+        # 7. Binary Target
+        y = 1 if net_r > 0 else 0
+        labels.append(y)
+
+    # Pad the end with NaNs since we can't label the last H bars
+    labels = labels + [np.nan] * (n - len(labels))
+
+    d["y"] = labels
+
+    # Drop rows where target is unknown
+    d = d.dropna(subset=["y"]).reset_index(drop=True)
+    d["y"] = d["y"].astype(int)
+
     return d

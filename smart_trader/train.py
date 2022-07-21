@@ -7,7 +7,7 @@ from xgboost import XGBClassifier
 import config
 from data import AsyncExecutor
 from features import add_features
-from labels import add_entry_aligned_labels_fixed_horizon
+from labels import add_triple_barrier_labels
 from utils import ensure_dir, symbol_to_filename, save_json
 
 
@@ -91,12 +91,15 @@ async def train_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame |
     df_feat, feature_cols = add_features(df, btc_df=btc_df if symbol != "BTC/USDT" else None)
 
     # labels
-    ds = add_entry_aligned_labels_fixed_horizon(
+    ds = add_triple_barrier_labels(
         df_feat,
         H=config.H,
-        fee_entry=config.FEE_MAKER,
-        fee_exit=config.FEE_TAKER,
+        fee_entry=config.FEE_ENTRY,  # Taker (0.05%)
+        fee_exit=config.FEE_EXIT,  # Taker (0.05%)
+        fee_maker=config.FEE_MAKER,  # <--- NEW ARGUMENT (0.02%)
         slippage_alpha=config.SLIPPAGE_ALPHA,
+        sl_mult=config.SL_MULT,
+        tp_mult=config.TP_MULT
     )
 
     if len(ds) < config.MIN_TRAIN_ROWS:
