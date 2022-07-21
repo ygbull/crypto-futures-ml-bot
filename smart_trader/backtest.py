@@ -92,18 +92,31 @@ def backtest_triple_barrier_aligned(
                     curr_row = ds.iloc[curr_idx]
                     curr_low = float(curr_row["low"])
                     curr_high = float(curr_row["high"])
+                    curr_close = float(curr_row["close"])  # Needed for stale check
 
-                    # Conservative: SL first
+                    # 1. Check Stop Loss (Conservative: SL first)
                     if curr_low <= sl_price:
                         exit_price = sl_price
                         exit_i = curr_idx
                         exit_reason = "SL"
                         break
+
+                    # 2. Check Take Profit
                     elif curr_high >= tp_price:
                         exit_price = tp_price
                         exit_i = curr_idx
                         exit_reason = "TP"
                         break
+
+                    # If we are halfway through time (H/2) and price hasn't moved much
+                    if bars_held >= config.TIME_LIMIT_EARLY:
+                        # Calculate floating return
+                        floating_r = (curr_close / entry_price) - 1.0
+                        if floating_r < config.STALE_THRESHOLD:
+                            exit_price = curr_close  # Exit at Close of this bar
+                            exit_i = curr_idx
+                            exit_reason = "STALE"
+                            break
 
                 # Time Exit
                 if exit_reason == "":

@@ -70,6 +70,9 @@ NO_TRADE_HI = 0.52
 MIN_ADX = 20.0
 USE_EMA_FILTER = True
 
+TIME_LIMIT_EARLY = 12  # Half of H (12 hours)
+STALE_THRESHOLD = 0.002  # 0.2% (If we aren't up 0.2% by hour 12, get out)
+
 COOLDOWN_BARS = min(H, 12)
 
 USE_ALL_BALANCE = False
