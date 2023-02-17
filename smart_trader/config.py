@@ -23,6 +23,10 @@ H = 24
 SL_MULT = 2  # (1.5 to 2.5)
 TP_MULT = 4  # (2 to 4)
 
+ENABLE_SHORTS = True
+POSITION_SIZE_SCALE = 10.0
+MAX_POSITION_SCALE = 2.5
+
 # ===== FEE STRUCTURE (Binance Futures Standard) =====
 FEE_MAKER = 0.0002  # 0.02% (Entry)
 FEE_TAKER = 0.0005  # 0.05% (Exit/Stop Loss)
