@@ -1,2 +1,16 @@
-/smart_trader/.env
+# Environment
+.env
+
+# Models
 /smart_trader/models/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.idea/
+
+# macOS
+.DS_Store
