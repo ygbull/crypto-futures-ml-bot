@@ -4,6 +4,9 @@
 # Models
 /smart_trader/models/
 
+# Data cache
+/smart_trader/cache/
+
 # Python
 __pycache__/
 *.pyc

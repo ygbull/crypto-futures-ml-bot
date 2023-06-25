@@ -1,6 +1,7 @@
 import asyncio
 import os
 import csv
+import json
 import numpy as np
 import pandas as pd
 from joblib import load
@@ -19,13 +20,14 @@ def log_row(row):
     with open(LOG_FILE, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         if not file_exists:
-            w.writerow(["ts_utc", "symbol", "price", "p", "signal", "reason", "usdt", "pos_coin", "entry", "cooldown"])
+            w.writerow(["ts_utc", "symbol", "price", "p", "tau", "signal", "reason",
+                         "usdt", "pos_coin", "entry", "cooldown"])
         w.writerow(row)
 
 
 class BotState:
     def __init__(self):
-        self.positions = {}  # symbol -> dict
+        self.positions = {}
         self.wallet = {"USDT": 1000.0}
         for s in config.SYMBOLS:
             self.wallet[s.split("/")[0]] = 0.0
@@ -40,8 +42,8 @@ class BotState:
             }
 
 
-async def process_symbol(symbol: str, exec_: AsyncExecutor, state: BotState, models: dict,
-                         btc_df_latest: pd.DataFrame | None):
+async def process_symbol(symbol: str, exec_: AsyncExecutor, state: BotState,
+                         model_data: dict, btc_df_latest: pd.DataFrame | None):
     state.ensure_symbol(symbol)
     pos = state.positions[symbol]
     coin = symbol.split("/")[0]
@@ -49,7 +51,6 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: BotState, mod
     if pos["cooldown"] > 0:
         pos["cooldown"] -= 1
 
-    # Pull enough bars to compute indicators safely
     df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=600)
     if df.empty or len(df) < 300:
         return
@@ -58,13 +59,16 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: BotState, mod
     if df_feat.empty:
         return
 
-    # live inference on last CLOSED bar at time t
     last = df_feat.iloc[-1]
     X_last = df_feat.iloc[[-1]][feat_cols].astype(float)
 
-    model = models.get(symbol)
-    if model is None:
+    md = model_data.get(symbol)
+    if md is None:
         return
+
+    model = md["model"]
+    base_rate = md.get("base_rate", 0.40)
+    tau_in = base_rate + config.TAU_EDGE
 
     p = float(model.predict_proba(X_last)[0][1])
     price = float(last["close"])
@@ -72,28 +76,29 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: BotState, mod
     signal = "HOLD"
     reason = "Waiting"
 
-    # Hysteresis + no-trade zone + cooldown + one-position-per-symbol
+    no_trade_lo = base_rate - 0.02
+    no_trade_hi = base_rate + 0.01
+
     if not pos["active"]:
-        if pos["cooldown"] == 0 and not (config.NO_TRADE_LO < p < config.NO_TRADE_HI):
-            if p >= config.TAU_IN:
+        if pos["cooldown"] == 0 and not (no_trade_lo < p < no_trade_hi):
+            if p >= tau_in:
                 signal = "BUY"
-                reason = f"p={p:.3f} >= {config.TAU_IN}"
+                reason = f"p={p:.3f} >= tau={tau_in:.3f}"
     else:
-        # For fixed-horizon live, you’d normally exit at time t+H open.
-        # Here we keep it simple: allow probabilistic early exit.
-        if p <= config.TAU_OUT:
+        tau_out = base_rate - 0.02
+        if p <= tau_out:
             signal = "SELL"
-            reason = f"p={p:.3f} <= {config.TAU_OUT}"
+            reason = f"p={p:.3f} <= tau_out={tau_out:.3f}"
 
     # Paper execution
-    if signal == "BUY" and (not pos["active"]):
+    if signal == "BUY" and not pos["active"]:
         if config.USE_ALL_BALANCE:
             amt = state.wallet["USDT"] * 0.99
         else:
             amt = min(config.TRADE_AMOUNT_USDT, state.wallet["USDT"])
 
         if amt >= 10.0:
-            qty = (amt * (1.0 - config.FEE_PER_SIDE)) / price
+            qty = (amt * (1.0 - config.FEE_TAKER)) / price
             state.wallet["USDT"] -= amt
             state.wallet[coin] += qty
 
@@ -104,7 +109,7 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: BotState, mod
     if signal == "SELL" and pos["active"]:
         qty = state.wallet[coin]
         gross = qty * price
-        net = gross * (1.0 - config.FEE_PER_SIDE)
+        net = gross * (1.0 - config.FEE_TAKER)
 
         state.wallet["USDT"] += net
         state.wallet[coin] = 0.0
@@ -115,43 +120,42 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: BotState, mod
         pos["cooldown"] = config.COOLDOWN_BARS
 
     log_row([
-        now_str(),
-        symbol,
-        f"{price:.8f}",
-        f"{p:.4f}",
-        signal,
-        reason,
-        f"{state.wallet['USDT']:.2f}",
-        f"{state.wallet[coin]:.8f}",
-        f"{pos['entry_price']:.8f}",
-        str(pos["cooldown"]),
+        now_str(), symbol, f"{price:.8f}", f"{p:.4f}", f"{tau_in:.4f}",
+        signal, reason, f"{state.wallet['USDT']:.2f}",
+        f"{state.wallet[coin]:.8f}", f"{pos['entry_price']:.8f}", str(pos["cooldown"]),
     ])
 
     if signal != "HOLD":
-        print(f"{symbol} {signal} price={price:.6f} p={p:.3f} usdt={state.wallet['USDT']:.2f} ({reason})")
+        print(f"{symbol} {signal} price={price:.6f} p={p:.3f} tau={tau_in:.3f} "
+              f"usdt={state.wallet['USDT']:.2f} ({reason})")
 
 
 async def main():
-    # Load models
-    models = {}
+    # Load models (new format: dict with model + base_rate)
+    model_data = {}
     for s in config.SYMBOLS:
         path = os.path.join(config.MODEL_DIR, f"{symbol_to_filename(s)}.joblib")
         if os.path.isfile(path):
-            models[s] = load(path)
+            saved = load(path)
+            if isinstance(saved, dict):
+                model_data[s] = saved
+            else:
+                model_data[s] = {"model": saved, "base_rate": 0.40}
 
-    if not models:
+    if not model_data:
         raise RuntimeError("No models found. Run train.py first.")
+
+    print(f"Loaded models for: {list(model_data.keys())}")
 
     exec_ = AsyncExecutor(config.EXCHANGE_ID, config.API_KEY, config.API_SECRET, config.DEFAULT_MARKET_TYPE)
     state = BotState()
 
     try:
         while True:
-            # BTC context for this cycle (optional)
             btc_df_latest = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=600)
 
             for s in config.SYMBOLS:
-                await process_symbol(s, exec_, state, models, btc_df_latest)
+                await process_symbol(s, exec_, state, model_data, btc_df_latest)
                 await asyncio.sleep(0.2)
 
             await asyncio.sleep(config.POLL_SECONDS)

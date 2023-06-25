@@ -10,202 +10,288 @@ from labels import add_trend_aligned_labels
 from utils import ensure_dir, symbol_to_filename
 
 
+def build_rolling_predictions(ds, models_list, feature_cols):
+    """
+    Walk-forward prediction: for each bar, use the latest model
+    whose cutoff_idx <= current bar. Simulates live rolling retraining.
+    Vectorized: predict in bulk per model segment.
+    """
+    n = len(ds)
+    X = ds[feature_cols].astype(float).values
+    prob = np.full(n, 0.5)
+    base_rates = np.full(n, 0.40)
+
+    # Sort models by cutoff
+    sorted_models = sorted(models_list, key=lambda m: m["cutoff_idx"])
+
+    if not sorted_models:
+        return prob, base_rates
+
+    # Build segments: each model covers [its_cutoff, next_model_cutoff)
+    for idx, m in enumerate(sorted_models):
+        seg_start = m["cutoff_idx"]
+        seg_end = sorted_models[idx + 1]["cutoff_idx"] if idx + 1 < len(sorted_models) else n
+
+        if seg_start >= n or seg_end <= seg_start:
+            continue
+
+        seg_end = min(seg_end, n)
+        X_seg = X[seg_start:seg_end]
+        prob[seg_start:seg_end] = m["model"].predict_proba(X_seg)[:, 1]
+        base_rates[seg_start:seg_end] = m["base_rate"]
+
+    return prob, base_rates
+
+
 def backtest_bidirectional_quant(
         ds: pd.DataFrame,
         prob: np.ndarray,
+        base_rates: np.ndarray,
         H: int,
         fee_entry: float,
         fee_exit: float,
         fee_maker: float,
         slippage_alpha: float,
-        tau_in: float,
         sl_mult: float,
         tp_mult: float,
         cooldown_bars: int,
 ):
     n = len(ds)
-    in_pos = False
     cooldown = 0
     trades = []
 
     initial_equity = 1000.0
     equity = initial_equity
-    base_bet = 200.0  # Base bet size
+    base_bet = config.BASE_BET
 
     slippage_series = slippage_alpha * (ds["atr14"] / ds["close"])
 
     i = 0
     while i < n - (1 + H):
-        if cooldown > 0: cooldown -= 1; i += 1; continue
+        if cooldown > 0:
+            cooldown -= 1
+            i += 1
+            continue
 
         p = float(prob[i])
+        br = float(base_rates[i])
+        tau_in = br + config.TAU_EDGE
 
-        if not in_pos:
-            # Filters
-            if config.NO_TRADE_LO < p < config.NO_TRADE_HI: i += 1; continue
+        no_trade_lo = br - 0.02
+        no_trade_hi = br + 0.01
 
-            # ADX Filter
-            if float(ds.loc[i, "adx14"]) < config.MIN_ADX: i += 1; continue
+        if no_trade_lo < p < no_trade_hi:
+            i += 1
+            continue
 
-            # ENTRY SIGNAL
-            if p >= tau_in:
-                # --- 1. Determine Direction (Independent Logic) ---
-                curr_close = float(ds.loc[i, "close"])
-                curr_ema = float(ds.loc[i, "ema200"])
+        if float(ds.loc[i, "adx14"]) < config.MIN_ADX:
+            i += 1
+            continue
 
-                direction = 1  # Default Long
-                if config.ENABLE_SHORTS and config.USE_EMA_FILTER:
-                    if not np.isnan(curr_ema) and curr_close < curr_ema:
-                        direction = -1
+        if p >= tau_in:
+            curr_close = float(ds.loc[i, "close"])
+            curr_ema = float(ds.loc[i, "ema200"])
 
-                # --- 2. Calculate Position Size (Quant Sizing) ---
-                # Scale = ((p - 0.5) / 0.5) * Scale_Factor
-                raw_scale = ((p - 0.5) / 0.5) * config.POSITION_SIZE_SCALE
-                scale = max(0.1, min(raw_scale, config.MAX_POSITION_SCALE))
-                bet_amt = min(base_bet * scale, equity)
+            direction = 1
+            if config.ENABLE_SHORTS and config.USE_EMA_FILTER:
+                if not np.isnan(curr_ema) and curr_close < curr_ema:
+                    direction = -1
 
-                # Execution Data
-                entry_i = i + 1
-                entry_time = ds.loc[entry_i, "timestamp"]
-                entry_price = float(ds.loc[entry_i, "open"])
-                entry_atr = float(ds.loc[i, "atr14"])
+            edge = (p - br) / (1.0 - br)
+            raw_scale = edge * config.POSITION_SIZE_SCALE
+            scale = max(0.1, min(raw_scale, config.MAX_POSITION_SCALE))
+            bet_amt = min(base_bet * scale, equity)
 
-                # Barriers
-                if direction == 1:
-                    sl_price = entry_price - (entry_atr * sl_mult)
-                    tp_price = entry_price + (entry_atr * tp_mult)
-                else:
-                    sl_price = entry_price + (entry_atr * sl_mult)
-                    tp_price = entry_price - (entry_atr * tp_mult)
+            entry_i = i + 1
+            entry_time = ds.loc[entry_i, "timestamp"]
+            entry_price = float(ds.loc[entry_i, "open"])
+            entry_atr = float(ds.loc[i, "atr14"])
 
-                exit_price = 0.0;
-                exit_reason = "";
-                exit_i = -1
+            if direction == 1:
+                sl_price = entry_price - (entry_atr * sl_mult)
+                tp_price = entry_price + (entry_atr * tp_mult)
+            else:
+                sl_price = entry_price + (entry_atr * sl_mult)
+                tp_price = entry_price - (entry_atr * tp_mult)
 
-                # Scan
-                for bars_held in range(H):
-                    curr_idx = entry_i + bars_held
-                    if curr_idx >= n: break
+            exit_price = 0.0
+            exit_reason = ""
+            exit_i = -1
 
-                    c_row = ds.iloc[curr_idx]
-                    c_low = float(c_row["low"])
-                    c_high = float(c_row["high"])
-                    c_close = float(c_row["close"])
-
-                    if direction == 1:  # LONG
-                        if c_low <= sl_price:
-                            exit_price = sl_price; exit_i = curr_idx; exit_reason = "SL"; break
-                        elif c_high >= tp_price:
-                            exit_price = tp_price; exit_i = curr_idx; exit_reason = "TP"; break
-                    else:  # SHORT
-                        if c_high >= sl_price:
-                            exit_price = sl_price; exit_i = curr_idx; exit_reason = "SL"; break
-                        elif c_low <= tp_price:
-                            exit_price = tp_price; exit_i = curr_idx; exit_reason = "TP"; break
-
-                    # Stale Exit
-                    if bars_held >= config.TIME_LIMIT_EARLY:
-                        if direction == 1:
-                            float_r = (c_close / entry_price) - 1.0
-                        else:
-                            float_r = (entry_price - c_close) / entry_price
-
-                        if float_r < config.STALE_THRESHOLD:
-                            exit_price = c_close;
-                            exit_i = curr_idx;
-                            exit_reason = "STALE";
-                            break
-
-                if exit_reason == "":
-                    exit_i = entry_i + H
-                    if exit_i < n:
-                        exit_price = float(ds.loc[exit_i, "open"]); exit_reason = "TIME"
-                    else:
-                        exit_price = float(ds.iloc[-1]["close"]); exit_reason = "FORCE"
-
-                # Costs & PnL
-                s_eff = float(slippage_series.iloc[exit_i]) if (exit_i < n and exit_reason != "TP") else 0.0
-                cost_exit = fee_maker if exit_reason == "TP" else fee_exit
+            for bars_held in range(H):
+                curr_idx = entry_i + bars_held
+                if curr_idx >= n:
+                    break
+                c_row = ds.iloc[curr_idx]
+                c_low, c_high, c_close = float(c_row["low"]), float(c_row["high"]), float(c_row["close"])
 
                 if direction == 1:
-                    gross_r = (exit_price / entry_price) - 1.0
+                    if c_low <= sl_price:
+                        exit_price, exit_i, exit_reason = sl_price, curr_idx, "SL"; break
+                    elif c_high >= tp_price:
+                        exit_price, exit_i, exit_reason = tp_price, curr_idx, "TP"; break
                 else:
-                    gross_r = (entry_price - exit_price) / entry_price
+                    if c_high >= sl_price:
+                        exit_price, exit_i, exit_reason = sl_price, curr_idx, "SL"; break
+                    elif c_low <= tp_price:
+                        exit_price, exit_i, exit_reason = tp_price, curr_idx, "TP"; break
 
-                net_r = gross_r - (fee_entry + cost_exit + s_eff)
+                if bars_held >= config.TIME_LIMIT_EARLY:
+                    float_r = (c_close / entry_price - 1.0) if direction == 1 else (entry_price - c_close) / entry_price
+                    if float_r < config.STALE_THRESHOLD:
+                        exit_price, exit_i, exit_reason = c_close, curr_idx, "STALE"; break
 
-                pnl_usd = bet_amt * net_r
-                equity += pnl_usd
+            if exit_reason == "":
+                exit_i = entry_i + H
+                if exit_i < n:
+                    exit_price, exit_reason = float(ds.loc[exit_i, "open"]), "TIME"
+                else:
+                    exit_price, exit_reason = float(ds.iloc[-1]["close"]), "FORCE"
 
-                trades.append({
-                    "entry_t": str(entry_time),
-                    "dir": "LONG" if direction == 1 else "SHORT",
-                    "scale": scale,
-                    "net_r": net_r,
-                    "pnl_usd": pnl_usd,
-                    "equity": equity
-                })
+            s_eff = float(slippage_series.iloc[exit_i]) if (exit_i < n and exit_reason != "TP") else 0.0
+            cost_exit = fee_maker if exit_reason == "TP" else fee_exit
 
-                in_pos = False;
-                cooldown = cooldown_bars;
-                i = exit_i;
-                continue
+            gross_r = (exit_price / entry_price - 1.0) if direction == 1 else (entry_price - exit_price) / entry_price
+            net_r = gross_r - (fee_entry + cost_exit + s_eff)
+
+            pnl_usd = bet_amt * net_r
+            equity += pnl_usd
+
+            trades.append({
+                "entry_t": str(entry_time), "dir": "L" if direction == 1 else "S",
+                "scale": scale, "net_r": net_r, "pnl_usd": pnl_usd,
+                "equity": equity, "exit_reason": exit_reason,
+            })
+
+            cooldown = cooldown_bars
+            i = exit_i
+            continue
         i += 1
 
-    # Metrics
-    if not trades: return {"n_trades": 0, "net_return": 0.0, "pf": 0.0, "final_equity": 1000.0}
+    if not trades:
+        return {"n_trades": 0, "net_return": 0.0, "pf": 0.0, "final_equity": 1000.0,
+                "sharpe": 0.0, "max_dd": 0.0, "win_rate": 0.0, "exit_reasons": {}}
 
     pnls = np.array([t["pnl_usd"] for t in trades])
-    wins = pnls[pnls > 0];
+    rets = np.array([t["net_r"] for t in trades])
+    wins = pnls[pnls > 0]
     losses = pnls[pnls <= 0]
     pf = wins.sum() / -losses.sum() if losses.sum() < 0 else 99.9
     net = (trades[-1]["equity"] - initial_equity) / initial_equity
+    win_rate = len(wins) / len(pnls)
+    sharpe = (rets.mean() / rets.std() * np.sqrt(365 * 2)) if rets.std() > 0 else 0.0
+
+    eq_curve = np.array([initial_equity] + [t["equity"] for t in trades])
+    peak = np.maximum.accumulate(eq_curve)
+    dd = (eq_curve - peak) / peak
+
+    reasons = {}
+    for t in trades:
+        r = t["exit_reason"]
+        reasons[r] = reasons.get(r, 0) + 1
 
     return {
-        "n_trades": len(trades),
-        "net_return": net,
-        "pf": pf,
+        "n_trades": len(trades), "net_return": net, "pf": pf,
         "final_equity": trades[-1]["equity"],
-        "avg_scale": np.mean([t["scale"] for t in trades])
+        "avg_scale": np.mean([t["scale"] for t in trades]),
+        "sharpe": sharpe, "max_dd": float(dd.min()), "win_rate": win_rate,
+        "exit_reasons": reasons,
     }
 
 
 async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | None):
     fname = symbol_to_filename(symbol)
-    model = load(f"{config.MODEL_DIR}/{fname}.joblib")
-    df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
-    if df.empty: return
-    df_feat, feature_cols = add_features(df, btc_df=btc_df if symbol != "BTC/USDT" else None)
+    saved = load(f"{config.MODEL_DIR}/{fname}.joblib")
 
-    # We still use add_trend_aligned_labels for TRAINING alignment, but backtest calculates its own direction
+    # Fetch data
+    df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
+    if df.empty:
+        return
+
+    funding = await exec_.fetch_funding_rates(symbol, limit=5000)
+    oi = await exec_.fetch_open_interest(symbol, timeframe="1h", limit=5000)
+    cross = await exec_.fetch_cross_exchange_ohlcv(
+        symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
+        exchanges=config.CROSS_EXCHANGES
+    )
+
+    # HTF data
+    htf_dfs = {}
+    for tf in config.HTF_TIMEFRAMES:
+        htf_dfs[tf] = await exec_.fetch_ohlcv_full(symbol, tf, limit=35000)
+
+    df_feat, feature_cols = add_features(
+        df, btc_df=btc_df if symbol != "BTC/USDT" else None,
+        funding_df=funding, oi_df=oi, cross_dfs=cross, htf_dfs=htf_dfs,
+    )
+
     ds = add_trend_aligned_labels(
         df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
         config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT
     )
 
-    X = ds[feature_cols].astype(float)
-    prob = model.predict_proba(X)[:, 1]
+    # Use the feature_cols from training (after feature selection)
+    saved_feature_cols = saved.get("feature_cols", feature_cols)
 
-    test_start = int(len(ds) * (1.0 - config.TEST_FRAC - config.VAL_FRAC))
+    # Handle rolling vs static model
+    if isinstance(saved, dict) and "models_list" in saved:
+        # Rolling: walk-forward predictions
+        models_list = saved["models_list"]
+        prob, base_rates = build_rolling_predictions(ds, models_list, saved_feature_cols)
+    elif isinstance(saved, dict) and "model" in saved:
+        # Static single model
+        model = saved["model"]
+        X = ds[saved_feature_cols].astype(float)
+        prob = model.predict_proba(X)[:, 1]
+        br = saved.get("base_rate", 0.40)
+        base_rates = np.full(len(ds), br)
+    else:
+        print(f"  ⚠️ Unknown model format for {symbol}")
+        return
+
+    # Walk-forward: test from the first model's cutoff (every bar uses only models trained before it)
+    if isinstance(saved, dict) and "models_list" in saved:
+        first_cutoff = min(m["cutoff_idx"] for m in saved["models_list"])
+        test_start = first_cutoff
+    else:
+        test_start = int(len(ds) * (1.0 - config.TEST_FRAC - config.VAL_FRAC))
+
+    test_prob = prob[test_start:]
+    test_br = base_rates[test_start:]
+    test_ds = ds.iloc[test_start:].reset_index(drop=True)
+
+    if len(test_ds) == 0:
+        print(f"  ⚠️ {symbol}: no test data")
+        return
+
+    # Diagnostics
+    print(f"  {symbol} test bars: {len(test_ds)} | prob range: [{test_prob.min():.3f}, {test_prob.max():.3f}] "
+          f"| mean br: {test_br.mean():.3f} | threshold: {test_br.mean() + config.TAU_EDGE:.3f}")
 
     res = backtest_bidirectional_quant(
-        ds.iloc[test_start:].reset_index(drop=True),
-        prob[test_start:],
+        test_ds, test_prob, test_br,
         config.H, config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
-        config.SLIPPAGE_ALPHA, config.TAU_IN, config.SL_MULT, config.TP_MULT, config.COOLDOWN_BARS
+        config.SLIPPAGE_ALPHA, config.TRADE_SL_MULT, config.TRADE_TP_MULT, config.COOLDOWN_BARS,
     )
 
+    exits = " ".join(f"{k}:{v}" for k, v in res.get("exit_reasons", {}).items())
     print(
-        f"{symbol:10s} Trd:{res['n_trades']:3d} Net:{res['net_return'] * 100:6.2f}% PF:{res['pf']:.2f} Eq:${res['final_equity']:.0f} AvgScale:{res.get('avg_scale', 0):.2f}x")
+        f"{symbol:10s} Trd:{res['n_trades']:3d} Net:{res['net_return'] * 100:+6.1f}% "
+        f"PF:{res['pf']:.2f} WR:{res['win_rate']:.0%} "
+        f"Sharpe:{res['sharpe']:.2f} MaxDD:{res['max_dd'] * 100:.1f}% "
+        f"Eq:${res['final_equity']:.0f} [{exits}]"
+    )
 
 
 async def main():
     ensure_dir(config.MODEL_DIR)
     exec_ = AsyncExecutor(config.EXCHANGE_ID, config.API_KEY, config.API_SECRET, config.DEFAULT_MARKET_TYPE)
     btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
+
     try:
-        print("\n=== Bi-Directional Backtest + Quant Sizing ===")
-        for s in config.SYMBOLS: await run_symbol(s, exec_, btc_df)
+        print("\n=== Walk-Forward Backtest (Rolling Models) ===")
+        for s in config.SYMBOLS:
+            await run_symbol(s, exec_, btc_df)
     finally:
         await exec_.close()
 
