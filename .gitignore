@@ -2,10 +2,10 @@
 .env
 
 # Models
-/smart_trader/models/
+/models/
 
 # Data cache
-/smart_trader/cache/
+/cache/
 
 # Python
 __pycache__/
