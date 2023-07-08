@@ -10,11 +10,13 @@ from labels import add_trend_aligned_labels
 from utils import ensure_dir, symbol_to_filename
 
 
-def build_rolling_predictions(ds, models_list, feature_cols):
+def build_rolling_predictions(ds, models_list, feature_cols, embargo=0):
     """
     Walk-forward prediction: for each bar, use the latest model
-    whose cutoff_idx <= current bar. Simulates live rolling retraining.
+    whose cutoff_idx + embargo <= current bar. Simulates live rolling retraining.
     Vectorized: predict in bulk per model segment.
+    embargo: number of bars to skip after each model's cutoff (prevents
+             validation label timing from drifting into predictions).
     """
     n = len(ds)
     X = ds[feature_cols].astype(float).values
@@ -27,10 +29,13 @@ def build_rolling_predictions(ds, models_list, feature_cols):
     if not sorted_models:
         return prob, base_rates
 
-    # Build segments: each model covers [its_cutoff, next_model_cutoff)
+    # Build segments: each model covers [cutoff+embargo, next_cutoff+embargo)
     for idx, m in enumerate(sorted_models):
-        seg_start = m["cutoff_idx"]
-        seg_end = sorted_models[idx + 1]["cutoff_idx"] if idx + 1 < len(sorted_models) else n
+        seg_start = m["cutoff_idx"] + embargo
+        if idx + 1 < len(sorted_models):
+            seg_end = sorted_models[idx + 1]["cutoff_idx"] + embargo
+        else:
+            seg_end = n
 
         if seg_start >= n or seg_end <= seg_start:
             continue
@@ -179,7 +184,10 @@ def backtest_bidirectional_quant(
     pf = wins.sum() / -losses.sum() if losses.sum() < 0 else 99.9
     net = (trades[-1]["equity"] - initial_equity) / initial_equity
     win_rate = len(wins) / len(pnls)
-    sharpe = (rets.mean() / rets.std() * np.sqrt(365 * 2)) if rets.std() > 0 else 0.0
+    # Annualize using actual trade frequency
+    test_days = (ds["timestamp"].iloc[-1] - ds["timestamp"].iloc[0]).total_seconds() / 86400
+    trades_per_year = len(rets) / (test_days / 365.25) if test_days > 0 else 1
+    sharpe = (rets.mean() / rets.std() * np.sqrt(trades_per_year)) if rets.std() > 0 else 0.0
 
     eq_curve = np.array([initial_equity] + [t["equity"] for t in trades])
     peak = np.maximum.accumulate(eq_curve)
@@ -227,7 +235,8 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
 
     ds = add_trend_aligned_labels(
         df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
-        config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT
+        config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT,
+        config.TIME_LIMIT_EARLY, config.STALE_THRESHOLD,
     )
 
     # Use the feature_cols from training (after feature selection)
@@ -237,7 +246,7 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
     if isinstance(saved, dict) and "models_list" in saved:
         # Rolling: walk-forward predictions
         models_list = saved["models_list"]
-        prob, base_rates = build_rolling_predictions(ds, models_list, saved_feature_cols)
+        prob, base_rates = build_rolling_predictions(ds, models_list, saved_feature_cols, embargo=config.H)
     elif isinstance(saved, dict) and "model" in saved:
         # Static single model
         model = saved["model"]
@@ -249,10 +258,10 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
         print(f"  ⚠️ Unknown model format for {symbol}")
         return
 
-    # Walk-forward: test from the first model's cutoff (every bar uses only models trained before it)
+    # Walk-forward: test from first model's cutoff + H embargo
     if isinstance(saved, dict) and "models_list" in saved:
         first_cutoff = min(m["cutoff_idx"] for m in saved["models_list"])
-        test_start = first_cutoff
+        test_start = first_cutoff + config.H
     else:
         test_start = int(len(ds) * (1.0 - config.TEST_FRAC - config.VAL_FRAC))
 
@@ -271,7 +280,7 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
     res = backtest_bidirectional_quant(
         test_ds, test_prob, test_br,
         config.H, config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
-        config.SLIPPAGE_ALPHA, config.TRADE_SL_MULT, config.TRADE_TP_MULT, config.COOLDOWN_BARS,
+        config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT, config.COOLDOWN_BARS,
     )
 
     exits = " ".join(f"{k}:{v}" for k, v in res.get("exit_reasons", {}).items())

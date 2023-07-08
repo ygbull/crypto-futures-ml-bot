@@ -76,8 +76,7 @@ def train_symbol_rolling(symbol, ds, feature_cols):
 
         model, best_iter = train_single_model(X_train, y_train, X_val, y_val)
 
-        # Compute base rate for this window
-        window_base_rate = float(y.iloc[:cutoff].mean())
+        window_base_rate = float(y.iloc[:max(1, cutoff - config.H)].mean())
 
         from sklearn.metrics import roc_auc_score
         p_val = model.predict_proba(X_val)[:, 1]
@@ -153,14 +152,15 @@ def select_features(X, y, feature_cols):
     Select features using correlation pruning + importance.
     ONLY uses data before the first rolling test point to avoid timing bias.
     """
-    # Use only data up to the first rolling retrain cutoff (= first test point)
+    # Use only data up to the first rolling retrain cutoff, minus H to avoid
     first_test = config.MIN_TRAIN_BARS + config.VAL_BARS
+    safe_end = first_test - config.H
     # For feature selection, use only pre-test data with a train/val split
-    sel_train_end = int(first_test * 0.7)
-    sel_val_end = first_test
+    sel_train_end = int(safe_end * 0.7)
+    sel_val_end = safe_end
 
-    X_sel = X.iloc[:first_test]
-    y_sel = y.iloc[:first_test]
+    X_sel = X.iloc[:safe_end]
+    y_sel = y.iloc[:safe_end]
 
     # 1. Correlation pruning on pre-test data only
     corr = X_sel[feature_cols].corr().abs()
@@ -210,7 +210,8 @@ def prepare_and_train(symbol, df, btc_df, funding_df, oi_df, cross_dfs, htf_dfs=
     ds = add_trend_aligned_labels(
         df_feat, config.H,
         config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
-        config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT
+        config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT,
+        config.TIME_LIMIT_EARLY, config.STALE_THRESHOLD,
     )
 
     if len(ds) < config.MIN_TRAIN_ROWS:

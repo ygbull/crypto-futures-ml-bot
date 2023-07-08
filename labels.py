@@ -10,7 +10,9 @@ def add_trend_aligned_labels(
         fee_maker: float,
         slippage_alpha: float,
         sl_mult: float,
-        tp_mult: float
+        tp_mult: float,
+        time_limit_early: int = 0,
+        stale_threshold: float = -0.003,
 ) -> pd.DataFrame:
     """
     Advanced Bi-Directional Labeling:
@@ -100,6 +102,19 @@ def add_trend_aligned_labels(
                     exit_price = tp_price;
                     exit_idx = curr;
                     reason = "TP";
+                    break
+
+            # STALE exit: cut losing trades early (matches backtest logic)
+            if time_limit_early > 0 and k >= time_limit_early:
+                c_close = close_arr[curr]
+                if direction == 1:
+                    float_r = (c_close / entry_price) - 1.0
+                else:
+                    float_r = (entry_price - c_close) / entry_price
+                if float_r < stale_threshold:
+                    exit_price = c_close;
+                    exit_idx = curr;
+                    reason = "STALE";
                     break
 
         # 4. Time Exit

@@ -30,13 +30,9 @@ HTF_TIMEFRAMES = ["1h", "4h"]
 
 # ===== Label / Horizon =====
 H = 12 * BAR_MULT        # 12 hours in bars (48 for 15m)
-# Label SL/TP (used for training labels — tighter = stronger signal)
-SL_MULT = 2.0
+# SL/TP in ATR units — same for labels, backtest, and live
+SL_MULT = 2.5
 TP_MULT = 3.0
-
-# Trading SL/TP (used in backtest/live — wider = less whipsaw)
-TRADE_SL_MULT = 2.5
-TRADE_TP_MULT = 3.0
 
 # Trailing stop: activate after price moves TRAIL_ACTIVATE ATR in profit,
 # then trail TRAIL_DISTANCE ATR behind the best price

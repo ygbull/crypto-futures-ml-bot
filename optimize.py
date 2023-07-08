@@ -113,7 +113,8 @@ async def run_optimization(n_trials=60):
 
     ds = add_trend_aligned_labels(
         df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
-        config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT
+        config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT,
+        config.TIME_LIMIT_EARLY, config.STALE_THRESHOLD,
     )
 
     # Feature selection first
