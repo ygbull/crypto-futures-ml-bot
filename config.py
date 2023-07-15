@@ -122,6 +122,7 @@ EQUITY_RISK_FRACTION = 0.01
 BASE_BET = 150.0
 
 # ===== Runtime =====
+DRY_RUN = True  # Paper trading mode (no real orders)
 POLL_SECONDS = 60
 MODEL_DIR = "models"
 LOG_DIR = "logs"
