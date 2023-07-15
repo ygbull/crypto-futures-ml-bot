@@ -71,6 +71,15 @@ def backtest_bidirectional_quant(
 
     slippage_series = slippage_alpha * (ds["atr14"] / ds["close"])
 
+    # Pre-extract funding rate and timestamp arrays for funding cost calc
+    has_funding = "funding_rate" in ds.columns
+    if has_funding:
+        funding_arr = ds["funding_rate"].values
+    ts_arr = ds["timestamp"].values if "timestamp" in ds.columns else None
+
+    # Minutes per bar (for funding settlement counting)
+    bar_minutes = 15  # 15m timeframe
+
     i = 0
     while i < n - (1 + H):
         if cooldown > 0:
@@ -109,8 +118,15 @@ def backtest_bidirectional_quant(
 
             entry_i = i + 1
             entry_time = ds.loc[entry_i, "timestamp"]
-            entry_price = float(ds.loc[entry_i, "open"])
+            entry_raw = float(ds.loc[entry_i, "open"])
             entry_atr = float(ds.loc[i, "atr14"])
+
+            # --- REALISTIC: Entry slippage (market order spread) ---
+            entry_slip = float(slippage_series.iloc[entry_i])
+            if direction == 1:
+                entry_price = entry_raw * (1.0 + entry_slip)  # buy higher
+            else:
+                entry_price = entry_raw * (1.0 - entry_slip)  # sell lower
 
             if direction == 1:
                 sl_price = entry_price - (entry_atr * sl_mult)
@@ -132,12 +148,17 @@ def backtest_bidirectional_quant(
 
                 if direction == 1:
                     if c_low <= sl_price:
-                        exit_price, exit_i, exit_reason = sl_price, curr_idx, "SL"; break
+                        # --- REALISTIC: SL gap-through ---
+                        # Fill at midpoint between SL and bar low (simulates slippage on stop)
+                        gap_fill = (sl_price + c_low) * 0.5
+                        exit_price, exit_i, exit_reason = gap_fill, curr_idx, "SL"; break
                     elif c_high >= tp_price:
                         exit_price, exit_i, exit_reason = tp_price, curr_idx, "TP"; break
                 else:
                     if c_high >= sl_price:
-                        exit_price, exit_i, exit_reason = sl_price, curr_idx, "SL"; break
+                        # --- REALISTIC: SL gap-through ---
+                        gap_fill = (sl_price + c_high) * 0.5
+                        exit_price, exit_i, exit_reason = gap_fill, curr_idx, "SL"; break
                     elif c_low <= tp_price:
                         exit_price, exit_i, exit_reason = tp_price, curr_idx, "TP"; break
 
@@ -153,11 +174,26 @@ def backtest_bidirectional_quant(
                 else:
                     exit_price, exit_reason = float(ds.iloc[-1]["close"]), "FORCE"
 
+            # Exit slippage (not for TP limit orders)
             s_eff = float(slippage_series.iloc[exit_i]) if (exit_i < n and exit_reason != "TP") else 0.0
             cost_exit = fee_maker if exit_reason == "TP" else fee_exit
 
             gross_r = (exit_price / entry_price - 1.0) if direction == 1 else (entry_price - exit_price) / entry_price
             net_r = gross_r - (fee_entry + cost_exit + s_eff)
+
+            # --- REALISTIC: Funding costs ---
+            # Positive funding rate = longs pay shorts
+            # Count 8h settlements during holding period
+            if has_funding and exit_i > entry_i:
+                bars_held_actual = exit_i - entry_i
+                hold_minutes = bars_held_actual * bar_minutes
+                n_settlements = hold_minutes / 480.0  # 480 min = 8 hours
+                # Average funding rate over holding period
+                avg_funding = float(np.nanmean(funding_arr[entry_i:exit_i + 1]))
+                if direction == 1:
+                    net_r -= n_settlements * avg_funding   # longs pay
+                else:
+                    net_r += n_settlements * avg_funding   # shorts receive
 
             pnl_usd = bet_amt * net_r
             equity += pnl_usd

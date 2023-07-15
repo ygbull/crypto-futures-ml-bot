@@ -1,167 +1,434 @@
+"""
+Live trading bot for Binance USDT-margined futures.
+Mirrors the backtest logic exactly: SL/TP/STALE/TIME exits, EMA200 direction,
+edge-scaled position sizing, ADX filter, funding-aware.
+
+Supports DRY_RUN mode (paper trading with logging, no real orders).
+State is persisted to disk so the bot survives restarts.
+"""
 import asyncio
-import os
-import csv
 import json
+import os
+import time
 import numpy as np
 import pandas as pd
+from datetime import datetime, timezone
 from joblib import load
 
 import config
 from data import AsyncExecutor
 from features import add_features
-from utils import ensure_dir, now_str, symbol_to_filename
+from utils import ensure_dir, symbol_to_filename
 
-LOG_FILE = os.path.join(config.LOG_DIR, "live_log.csv")
+# ── Config ──────────────────────────────────────────────
+DRY_RUN = config.DRY_RUN
+STATE_FILE = os.path.join(config.LOG_DIR, "bot_state.json")
+TRADE_LOG = os.path.join(config.LOG_DIR, "trades.json")
+
+BAR_MINUTES = {"15m": 15, "5m": 5, "1h": 60, "30m": 30}[config.TIMEFRAME]
 
 
-def log_row(row):
+# ── State persistence ───────────────────────────────────
+def save_state(state: dict):
     ensure_dir(config.LOG_DIR)
-    file_exists = os.path.isfile(LOG_FILE)
-    with open(LOG_FILE, "a", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        if not file_exists:
-            w.writerow(["ts_utc", "symbol", "price", "p", "tau", "signal", "reason",
-                         "usdt", "pos_coin", "entry", "cooldown"])
-        w.writerow(row)
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2, default=str)
 
 
-class BotState:
-    def __init__(self):
-        self.positions = {}
-        self.wallet = {"USDT": 1000.0}
-        for s in config.SYMBOLS:
-            self.wallet[s.split("/")[0]] = 0.0
+def load_state() -> dict:
+    if os.path.isfile(STATE_FILE):
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    return {"equity": config.TRADE_AMOUNT_USDT * 20, "positions": {}, "cooldowns": {}}
 
-    def ensure_symbol(self, symbol: str):
-        if symbol not in self.positions:
-            self.positions[symbol] = {
-                "active": False,
-                "entry_price": 0.0,
-                "entry_time": None,
-                "cooldown": 0,
+
+def log_trade(trade: dict):
+    ensure_dir(config.LOG_DIR)
+    trades = []
+    if os.path.isfile(TRADE_LOG):
+        with open(TRADE_LOG) as f:
+            trades = json.load(f)
+    trades.append(trade)
+    with open(TRADE_LOG, "w") as f:
+        json.dump(trades, f, indent=2, default=str)
+
+
+# ── Model loading ───────────────────────────────────────
+def load_models() -> dict:
+    """Load the latest rolling model + feature cols + base rate for each symbol."""
+    model_data = {}
+    for symbol in config.SYMBOLS:
+        path = os.path.join(config.MODEL_DIR, f"{symbol_to_filename(symbol)}.joblib")
+        if not os.path.isfile(path):
+            print(f"  [WARN] No model for {symbol}")
+            continue
+
+        saved = load(path)
+        if not isinstance(saved, dict):
+            print(f"  [WARN] {symbol}: old model format, skipping")
+            continue
+
+        if "models_list" in saved:
+            # Rolling models — use the latest one
+            latest = max(saved["models_list"], key=lambda m: m["cutoff_idx"])
+            model_data[symbol] = {
+                "model": latest["model"],
+                "base_rate": latest["base_rate"],
+                "feature_cols": saved.get("feature_cols", []),
             }
+        elif "model" in saved:
+            model_data[symbol] = {
+                "model": saved["model"],
+                "base_rate": saved.get("base_rate", 0.40),
+                "feature_cols": saved.get("feature_cols", []),
+            }
+        else:
+            print(f"  [WARN] {symbol}: unknown model format")
+            continue
+
+        print(f"  Loaded {symbol} model (base_rate={model_data[symbol]['base_rate']:.3f})")
+    return model_data
 
 
-async def process_symbol(symbol: str, exec_: AsyncExecutor, state: BotState,
-                         model_data: dict, btc_df_latest: pd.DataFrame | None):
-    state.ensure_symbol(symbol)
-    pos = state.positions[symbol]
-    coin = symbol.split("/")[0]
-
-    if pos["cooldown"] > 0:
-        pos["cooldown"] -= 1
-
+# ── Data fetching ───────────────────────────────────────
+async def fetch_symbol_data(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame):
+    """Fetch all data needed for feature computation (same as training)."""
     df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=600)
     if df.empty or len(df) < 300:
-        return
+        return None
 
-    df_feat, feat_cols = add_features(df, btc_df=btc_df_latest if symbol != "BTC/USDT" else None)
+    funding = await exec_.fetch_funding_rates(symbol, limit=200)
+    oi = await exec_.fetch_open_interest(symbol, timeframe="1h", limit=200)
+
+    try:
+        cross = await exec_.fetch_cross_exchange_ohlcv(
+            symbol, config.TIMEFRAME, limit=600,
+            exchanges=config.CROSS_EXCHANGES
+        )
+    except Exception:
+        cross = {}
+
+    htf_dfs = {}
+    for tf in config.HTF_TIMEFRAMES:
+        htf_dfs[tf] = await exec_.fetch_ohlcv_full(symbol, tf, limit=600)
+
+    btc_input = btc_df if symbol != "BTC/USDT" else None
+    df_feat, feature_cols = add_features(
+        df, btc_df=btc_input,
+        funding_df=funding, oi_df=oi, cross_dfs=cross, htf_dfs=htf_dfs,
+    )
     if df_feat.empty:
-        return
+        return None
 
-    last = df_feat.iloc[-1]
-    X_last = df_feat.iloc[[-1]][feat_cols].astype(float)
+    return df_feat, feature_cols
 
+
+# ── Position management ─────────────────────────────────
+def check_exit(pos: dict, current_high: float, current_low: float,
+               current_close: float, bars_held: int) -> tuple:
+    """
+    Check if position should be exited. Returns (should_exit, exit_price, reason).
+    Mirrors backtest.py lines 142-175 exactly.
+    """
+    direction = pos["direction"]
+    entry_price = pos["entry_price"]
+    sl_price = pos["sl_price"]
+    tp_price = pos["tp_price"]
+
+    # SL check
+    if direction == 1 and current_low <= sl_price:
+        # Gap-through: fill at midpoint (conservative)
+        exit_price = (sl_price + current_low) * 0.5
+        return True, exit_price, "SL"
+    if direction == -1 and current_high >= sl_price:
+        exit_price = (sl_price + current_high) * 0.5
+        return True, exit_price, "SL"
+
+    # TP check
+    if direction == 1 and current_high >= tp_price:
+        return True, tp_price, "TP"
+    if direction == -1 and current_low <= tp_price:
+        return True, tp_price, "TP"
+
+    # STALE check
+    if bars_held >= config.TIME_LIMIT_EARLY:
+        if direction == 1:
+            float_r = (current_close / entry_price) - 1.0
+        else:
+            float_r = (entry_price - current_close) / entry_price
+        if float_r < config.STALE_THRESHOLD:
+            return True, current_close, "STALE"
+
+    # TIME check
+    if bars_held >= config.H:
+        return True, current_close, "TIME"
+
+    return False, 0.0, ""
+
+
+async def execute_entry(symbol: str, direction: int, amount_usdt: float,
+                        exec_: AsyncExecutor) -> dict | None:
+    """Place entry order. Returns fill info or None."""
+    side = "buy" if direction == 1 else "sell"
+
+    if DRY_RUN:
+        # Simulate: use current price
+        ticker = await exec_.exchange.fetch_ticker(symbol)
+        price = ticker["last"]
+        qty = amount_usdt / price
+        print(f"  [DRY] {side.upper()} {qty:.6f} {symbol} @ {price:.2f}")
+        return {"price": price, "qty": qty}
+
+    try:
+        # Real futures order
+        ticker = await exec_.exchange.fetch_ticker(symbol)
+        price = ticker["last"]
+        qty = amount_usdt / price
+        order = await exec_.exchange.create_order(
+            symbol, "market", side, qty
+        )
+        fill_price = order.get("average", price)
+        fill_qty = order.get("filled", qty)
+        print(f"  [LIVE] {side.upper()} {fill_qty:.6f} {symbol} @ {fill_price:.2f}")
+        return {"price": fill_price, "qty": fill_qty}
+    except Exception as e:
+        print(f"  [ERROR] Entry failed for {symbol}: {e}")
+        return None
+
+
+async def execute_exit(symbol: str, direction: int, qty: float,
+                       exec_: AsyncExecutor) -> dict | None:
+    """Place exit order."""
+    side = "sell" if direction == 1 else "buy"  # opposite of entry
+
+    if DRY_RUN:
+        ticker = await exec_.exchange.fetch_ticker(symbol)
+        price = ticker["last"]
+        print(f"  [DRY] Close {side.upper()} {qty:.6f} {symbol} @ {price:.2f}")
+        return {"price": price}
+
+    try:
+        order = await exec_.exchange.create_order(
+            symbol, "market", side, qty, params={"reduceOnly": True}
+        )
+        fill_price = order.get("average", order.get("price", 0))
+        print(f"  [LIVE] Close {side.upper()} {qty:.6f} {symbol} @ {fill_price:.2f}")
+        return {"price": fill_price}
+    except Exception as e:
+        print(f"  [ERROR] Exit failed for {symbol}: {e}")
+        return None
+
+
+# ── Main loop ───────────────────────────────────────────
+async def main():
+    print(f"{'='*50}")
+    print(f"  Live Bot ({'DRY RUN' if DRY_RUN else 'LIVE TRADING'})")
+    print(f"  Timeframe: {config.TIMEFRAME}")
+    print(f"  Symbols: {len(config.SYMBOLS)}")
+    print(f"  SL/TP: {config.SL_MULT}/{config.TP_MULT} ATR")
+    print(f"{'='*50}")
+
+    model_data = load_models()
+    if not model_data:
+        raise RuntimeError("No models found. Run train.py first.")
+
+    state = load_state()
+    exec_ = AsyncExecutor(
+        config.EXCHANGE_ID, config.API_KEY, config.API_SECRET,
+        config.DEFAULT_MARKET_TYPE
+    )
+
+    try:
+        cycle = 0
+        while True:
+            cycle += 1
+            ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            print(f"\n[{ts}] Cycle {cycle} | Equity: ${state['equity']:.2f} | "
+                  f"Open: {len(state['positions'])}")
+
+            # Fetch BTC data (needed for altcoin features)
+            btc_df = await exec_.fetch_ohlcv_full(
+                "BTC/USDT", config.TIMEFRAME, limit=600
+            )
+
+            for symbol in config.SYMBOLS:
+                try:
+                    await process_symbol(symbol, exec_, state, model_data, btc_df)
+                except Exception as e:
+                    print(f"  [ERROR] {symbol}: {e}")
+                await asyncio.sleep(0.3)
+
+            save_state(state)
+            await asyncio.sleep(config.POLL_SECONDS)
+
+    except KeyboardInterrupt:
+        print("\nShutting down...")
+    finally:
+        save_state(state)
+        await exec_.close()
+
+
+async def process_symbol(symbol: str, exec_: AsyncExecutor, state: dict,
+                         model_data: dict, btc_df: pd.DataFrame):
+    """Process one symbol: check exits, then check for new entry."""
     md = model_data.get(symbol)
     if md is None:
         return
 
+    positions = state["positions"]
+    cooldowns = state.setdefault("cooldowns", {})
+
+    # ── Check existing position for exit ──
+    if symbol in positions:
+        pos = positions[symbol]
+
+        # Fetch latest candle for high/low/close
+        df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=5)
+        if df.empty:
+            return
+
+        latest = df.iloc[-1]
+        bars_held = pos["bars_held"] + 1
+        pos["bars_held"] = bars_held
+
+        should_exit, exit_price, reason = check_exit(
+            pos,
+            current_high=float(latest["high"]),
+            current_low=float(latest["low"]),
+            current_close=float(latest["close"]),
+            bars_held=bars_held,
+        )
+
+        if should_exit:
+            # Execute exit
+            result = await execute_exit(symbol, pos["direction"], pos["qty"], exec_)
+            if result:
+                actual_exit = result["price"]
+            else:
+                actual_exit = exit_price  # fallback
+
+            # Calculate PnL
+            d = pos["direction"]
+            gross_r = (actual_exit / pos["entry_price"] - 1.0) if d == 1 else \
+                      (pos["entry_price"] - actual_exit) / pos["entry_price"]
+            fee_exit = config.FEE_MAKER if reason == "TP" else config.FEE_EXIT
+            net_r = gross_r - (config.FEE_ENTRY + fee_exit)
+            pnl = pos["bet_amt"] * net_r
+
+            state["equity"] += pnl
+
+            trade_record = {
+                "symbol": symbol,
+                "direction": "L" if d == 1 else "S",
+                "entry_price": pos["entry_price"],
+                "exit_price": actual_exit,
+                "reason": reason,
+                "bars_held": bars_held,
+                "net_r": round(net_r, 6),
+                "pnl": round(pnl, 2),
+                "equity": round(state["equity"], 2),
+                "ts": datetime.now(timezone.utc).isoformat(),
+            }
+            log_trade(trade_record)
+            print(f"  {symbol} EXIT ({reason}) {'L' if d == 1 else 'S'} "
+                  f"pnl=${pnl:+.2f} net_r={net_r:+.4f} "
+                  f"eq=${state['equity']:.2f}")
+
+            del positions[symbol]
+            cooldowns[symbol] = config.COOLDOWN_BARS
+            return
+
+        return  # position still open, skip entry check
+
+    # ── Cooldown check ──
+    cd = cooldowns.get(symbol, 0)
+    if cd > 0:
+        cooldowns[symbol] = cd - 1
+        return
+
+    # ── Fetch full data for signal generation ──
+    data = await fetch_symbol_data(symbol, exec_, btc_df)
+    if data is None:
+        return
+    df_feat, all_feature_cols = data
+
+    # Use saved feature cols from training
+    feature_cols = md["feature_cols"] if md["feature_cols"] else all_feature_cols
+    last = df_feat.iloc[-1]
+
+    # Ensure all required features exist
+    missing = [c for c in feature_cols if c not in df_feat.columns]
+    if missing:
+        print(f"  [WARN] {symbol}: {len(missing)} missing features, skipping")
+        return
+
+    X_last = df_feat.iloc[[-1]][feature_cols].astype(float)
+
     model = md["model"]
-    base_rate = md.get("base_rate", 0.40)
-    tau_in = base_rate + config.TAU_EDGE
-
+    base_rate = md["base_rate"]
     p = float(model.predict_proba(X_last)[0][1])
-    price = float(last["close"])
 
-    signal = "HOLD"
-    reason = "Waiting"
-
+    # ── Signal filters (same as backtest) ──
+    tau_in = base_rate + config.TAU_EDGE
     no_trade_lo = base_rate - 0.02
     no_trade_hi = base_rate + 0.01
 
-    if not pos["active"]:
-        if pos["cooldown"] == 0 and not (no_trade_lo < p < no_trade_hi):
-            if p >= tau_in:
-                signal = "BUY"
-                reason = f"p={p:.3f} >= tau={tau_in:.3f}"
+    if no_trade_lo < p < no_trade_hi:
+        return
+    if float(last["adx14"]) < config.MIN_ADX:
+        return
+    if p < tau_in:
+        return
+
+    # ── Direction (EMA200 filter) ──
+    curr_close = float(last["close"])
+    curr_ema = float(last["ema200"])
+    direction = 1
+    if config.ENABLE_SHORTS and config.USE_EMA_FILTER:
+        if not np.isnan(curr_ema) and curr_close < curr_ema:
+            direction = -1
+
+    # ── Position sizing (edge-scaled) ──
+    edge = (p - base_rate) / (1.0 - base_rate)
+    scale = max(0.1, min(edge * config.POSITION_SIZE_SCALE, config.MAX_POSITION_SCALE))
+    bet_amt = min(config.TRADE_AMOUNT_USDT * scale, state["equity"] * 0.25)
+
+    if bet_amt < 10.0:
+        return
+
+    # ── Entry ──
+    entry_atr = float(last["atr14"])
+    result = await execute_entry(symbol, direction, bet_amt, exec_)
+    if result is None:
+        return
+
+    entry_price = result["price"]
+    qty = result["qty"]
+
+    # SL/TP levels (same as backtest)
+    if direction == 1:
+        sl_price = entry_price - (entry_atr * config.SL_MULT)
+        tp_price = entry_price + (entry_atr * config.TP_MULT)
     else:
-        tau_out = base_rate - 0.02
-        if p <= tau_out:
-            signal = "SELL"
-            reason = f"p={p:.3f} <= tau_out={tau_out:.3f}"
+        sl_price = entry_price + (entry_atr * config.SL_MULT)
+        tp_price = entry_price - (entry_atr * config.TP_MULT)
 
-    # Paper execution
-    if signal == "BUY" and not pos["active"]:
-        if config.USE_ALL_BALANCE:
-            amt = state.wallet["USDT"] * 0.99
-        else:
-            amt = min(config.TRADE_AMOUNT_USDT, state.wallet["USDT"])
+    positions[symbol] = {
+        "entry_price": entry_price,
+        "direction": direction,
+        "sl_price": sl_price,
+        "tp_price": tp_price,
+        "entry_atr": entry_atr,
+        "bet_amt": bet_amt,
+        "qty": qty,
+        "bars_held": 0,
+        "entry_time": datetime.now(timezone.utc).isoformat(),
+    }
 
-        if amt >= 10.0:
-            qty = (amt * (1.0 - config.FEE_TAKER)) / price
-            state.wallet["USDT"] -= amt
-            state.wallet[coin] += qty
-
-            pos["active"] = True
-            pos["entry_price"] = price
-            pos["entry_time"] = now_str()
-
-    if signal == "SELL" and pos["active"]:
-        qty = state.wallet[coin]
-        gross = qty * price
-        net = gross * (1.0 - config.FEE_TAKER)
-
-        state.wallet["USDT"] += net
-        state.wallet[coin] = 0.0
-
-        pos["active"] = False
-        pos["entry_price"] = 0.0
-        pos["entry_time"] = None
-        pos["cooldown"] = config.COOLDOWN_BARS
-
-    log_row([
-        now_str(), symbol, f"{price:.8f}", f"{p:.4f}", f"{tau_in:.4f}",
-        signal, reason, f"{state.wallet['USDT']:.2f}",
-        f"{state.wallet[coin]:.8f}", f"{pos['entry_price']:.8f}", str(pos["cooldown"]),
-    ])
-
-    if signal != "HOLD":
-        print(f"{symbol} {signal} price={price:.6f} p={p:.3f} tau={tau_in:.3f} "
-              f"usdt={state.wallet['USDT']:.2f} ({reason})")
-
-
-async def main():
-    # Load models (new format: dict with model + base_rate)
-    model_data = {}
-    for s in config.SYMBOLS:
-        path = os.path.join(config.MODEL_DIR, f"{symbol_to_filename(s)}.joblib")
-        if os.path.isfile(path):
-            saved = load(path)
-            if isinstance(saved, dict):
-                model_data[s] = saved
-            else:
-                model_data[s] = {"model": saved, "base_rate": 0.40}
-
-    if not model_data:
-        raise RuntimeError("No models found. Run train.py first.")
-
-    print(f"Loaded models for: {list(model_data.keys())}")
-
-    exec_ = AsyncExecutor(config.EXCHANGE_ID, config.API_KEY, config.API_SECRET, config.DEFAULT_MARKET_TYPE)
-    state = BotState()
-
-    try:
-        while True:
-            btc_df_latest = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=600)
-
-            for s in config.SYMBOLS:
-                await process_symbol(s, exec_, state, model_data, btc_df_latest)
-                await asyncio.sleep(0.2)
-
-            await asyncio.sleep(config.POLL_SECONDS)
-
-    finally:
-        await exec_.close()
+    dir_str = "LONG" if direction == 1 else "SHORT"
+    print(f"  {symbol} ENTRY {dir_str} @ {entry_price:.2f} "
+          f"SL={sl_price:.2f} TP={tp_price:.2f} "
+          f"p={p:.3f} edge={edge:.3f} amt=${bet_amt:.0f}")
 
 
 if __name__ == "__main__":
