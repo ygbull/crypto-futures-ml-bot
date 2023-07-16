@@ -220,10 +220,23 @@ def backtest_bidirectional_quant(
     pf = wins.sum() / -losses.sum() if losses.sum() < 0 else 99.9
     net = (trades[-1]["equity"] - initial_equity) / initial_equity
     win_rate = len(wins) / len(pnls)
-    # Annualize using actual trade frequency
-    test_days = (ds["timestamp"].iloc[-1] - ds["timestamp"].iloc[0]).total_seconds() / 86400
-    trades_per_year = len(rets) / (test_days / 365.25) if test_days > 0 else 1
-    sharpe = (rets.mean() / rets.std() * np.sqrt(trades_per_year)) if rets.std() > 0 else 0.0
+
+    # Daily equity curve including flat days (standard Sharpe method)
+    trade_dates = pd.to_datetime([t["entry_t"] for t in trades])
+    date_range = pd.date_range(
+        start=ds["timestamp"].iloc[0].normalize(),
+        end=ds["timestamp"].iloc[-1].normalize(),
+        freq="D",
+    )
+    daily_pnl = pd.Series(0.0, index=date_range)
+    for t in trades:
+        day = pd.Timestamp(t["entry_t"]).normalize()
+        if day in daily_pnl.index:
+            daily_pnl.loc[day] += t["pnl_usd"]
+    daily_equity = initial_equity + daily_pnl.cumsum()
+    daily_returns = daily_equity.pct_change().fillna(0.0)
+    sharpe = (daily_returns.mean() / daily_returns.std() * np.sqrt(252)) \
+        if daily_returns.std() > 0 else 0.0
 
     eq_curve = np.array([initial_equity] + [t["equity"] for t in trades])
     peak = np.maximum.accumulate(eq_curve)

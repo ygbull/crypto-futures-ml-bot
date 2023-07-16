@@ -326,13 +326,36 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, compounding=Fa
     losses = pnls[pnls <= 0]
     pf = wins.sum() / -losses.sum() if losses.sum() < 0 else 99.9
 
-    eq_arr = np.array([initial_equity] + [t["equity"] for t in completed])
-    peak = np.maximum.accumulate(eq_arr)
-    dd = (eq_arr - peak) / peak
+    # --- Daily equity curve (includes flat days) ---
+    # Build day-by-day equity: on days with trade closures, equity changes;
+    # on days without, equity stays flat.
+    trade_dates = pd.to_datetime([t["entry_t"] for t in completed])
+    first_day = all_candidates[0]["signal_time"]
+    last_day = all_candidates[-1]["signal_time"]
+    date_range = pd.date_range(
+        start=pd.Timestamp(first_day).normalize(),
+        end=pd.Timestamp(last_day).normalize(),
+        freq="D",
+    )
 
-    test_days = (all_candidates[-1]["signal_time"] - all_candidates[0]["signal_time"]).total_seconds() / 86400
-    trades_per_year = len(rets) / (test_days / 365.25) if test_days > 0 else 1
-    sharpe = (rets.mean() / rets.std() * np.sqrt(trades_per_year)) if rets.std() > 0 else 0.0
+    # Map each trade's PnL to the day it closed (approximated by entry_t)
+    daily_pnl = pd.Series(0.0, index=date_range)
+    for t in completed:
+        day = pd.Timestamp(t["entry_t"]).normalize()
+        if day in daily_pnl.index:
+            daily_pnl.loc[day] += t["pnl_usd"]
+
+    daily_equity = initial_equity + daily_pnl.cumsum()
+    daily_returns = daily_equity.pct_change().fillna(0.0)
+
+    # Sharpe on daily returns including flat days (standard method)
+    sharpe = (daily_returns.mean() / daily_returns.std() * np.sqrt(252)) \
+        if daily_returns.std() > 0 else 0.0
+
+    # Max DD on daily equity curve
+    eq_peak = daily_equity.cummax()
+    daily_dd = (daily_equity - eq_peak) / eq_peak
+    max_dd = float(daily_dd.min())
 
     return {
         "n_trades": len(completed),
@@ -340,7 +363,7 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, compounding=Fa
         "pf": pf,
         "final_equity": equity,
         "sharpe": sharpe,
-        "max_dd": float(dd.min()),
+        "max_dd": max_dd,
         "win_rate": len(wins) / len(pnls),
         "trades": completed,
     }
