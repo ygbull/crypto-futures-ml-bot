@@ -1,0 +1,17 @@
+.git
+.env
+.env.production
+__pycache__
+*.pyc
+cache/
+logs/
+models/
+.idea/
+tests/
+optimize.py
+train.py
+backtest.py
+backtest_portfolio.py
+benchmark.py
+CLAUDE.md
+README.md

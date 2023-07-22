@@ -1,5 +1,7 @@
 # Environment
 .env
+.env.production
+docker-compose.override.yml
 
 # Models
 /models/

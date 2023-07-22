@@ -8,24 +8,53 @@ State is persisted to disk so the bot survives restarts.
 """
 import asyncio
 import json
+import logging
 import os
-import time
+import signal
 import numpy as np
 import pandas as pd
 from datetime import datetime, timezone
 from joblib import load
 
+import aiohttp
 import config
 from data import AsyncExecutor
 from features import add_features
+from log_setup import setup_logging
 from utils import ensure_dir, symbol_to_filename
+
+logger = logging.getLogger("bot")
 
 # ── Config ──────────────────────────────────────────────
 DRY_RUN = config.DRY_RUN
 STATE_FILE = os.path.join(config.LOG_DIR, "bot_state.json")
 TRADE_LOG = os.path.join(config.LOG_DIR, "trades.json")
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
 
 BAR_MINUTES = {"15m": 15, "5m": 5, "1h": 60, "30m": 30}[config.TIMEFRAME]
+
+# ── Graceful shutdown ──────────────────────────────────
+shutdown_event = asyncio.Event()
+
+
+def _handle_signal(sig, frame):
+    shutdown_event.set()
+
+
+# ── Discord notifications ──────────────────────────────
+async def notify(message: str):
+    """Send a notification to Discord. Never crashes the bot."""
+    if not DISCORD_WEBHOOK_URL:
+        return
+    try:
+        async with aiohttp.ClientSession() as session:
+            await session.post(
+                DISCORD_WEBHOOK_URL,
+                json={"content": message},
+                timeout=aiohttp.ClientTimeout(total=5),
+            )
+    except Exception:
+        pass
 
 
 # ── State persistence ───────────────────────────────────
@@ -60,12 +89,12 @@ def load_models() -> dict:
     for symbol in config.SYMBOLS:
         path = os.path.join(config.MODEL_DIR, f"{symbol_to_filename(symbol)}.joblib")
         if not os.path.isfile(path):
-            print(f"  [WARN] No model for {symbol}")
+            logger.warning("No model for %s", symbol)
             continue
 
         saved = load(path)
         if not isinstance(saved, dict):
-            print(f"  [WARN] {symbol}: old model format, skipping")
+            logger.warning("%s: old model format, skipping", symbol)
             continue
 
         if "models_list" in saved:
@@ -83,18 +112,19 @@ def load_models() -> dict:
                 "feature_cols": saved.get("feature_cols", []),
             }
         else:
-            print(f"  [WARN] {symbol}: unknown model format")
+            logger.warning("%s: unknown model format", symbol)
             continue
 
-        print(f"  Loaded {symbol} model (base_rate={model_data[symbol]['base_rate']:.3f})")
+        logger.info("Loaded %s model (base_rate=%.3f)",
+                     symbol, model_data[symbol]["base_rate"])
     return model_data
 
 
 # ── Data fetching ───────────────────────────────────────
 async def fetch_symbol_data(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame):
     """Fetch all data needed for feature computation (same as training)."""
-    df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=600)
-    if df.empty or len(df) < 300:
+    df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=1200)
+    if df.empty or len(df) < 600:
         return None
 
     funding = await exec_.fetch_funding_rates(symbol, limit=200)
@@ -102,7 +132,7 @@ async def fetch_symbol_data(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFr
 
     try:
         cross = await exec_.fetch_cross_exchange_ohlcv(
-            symbol, config.TIMEFRAME, limit=600,
+            symbol, config.TIMEFRAME, limit=1200,
             exchanges=config.CROSS_EXCHANGES
         )
     except Exception:
@@ -110,7 +140,7 @@ async def fetch_symbol_data(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFr
 
     htf_dfs = {}
     for tf in config.HTF_TIMEFRAMES:
-        htf_dfs[tf] = await exec_.fetch_ohlcv_full(symbol, tf, limit=600)
+        htf_dfs[tf] = await exec_.fetch_ohlcv_full(symbol, tf, limit=1200)
 
     btc_input = btc_df if symbol != "BTC/USDT" else None
     df_feat, feature_cols = add_features(
@@ -137,7 +167,6 @@ def check_exit(pos: dict, current_high: float, current_low: float,
 
     # SL check
     if direction == 1 and current_low <= sl_price:
-        # Gap-through: fill at midpoint (conservative)
         exit_price = (sl_price + current_low) * 0.5
         return True, exit_price, "SL"
     if direction == -1 and current_high >= sl_price:
@@ -172,15 +201,13 @@ async def execute_entry(symbol: str, direction: int, amount_usdt: float,
     side = "buy" if direction == 1 else "sell"
 
     if DRY_RUN:
-        # Simulate: use current price
         ticker = await exec_.exchange.fetch_ticker(symbol)
         price = ticker["last"]
         qty = amount_usdt / price
-        print(f"  [DRY] {side.upper()} {qty:.6f} {symbol} @ {price:.2f}")
+        logger.info("[DRY] %s %.6f %s @ %.2f", side.upper(), qty, symbol, price)
         return {"price": price, "qty": qty}
 
     try:
-        # Real futures order
         ticker = await exec_.exchange.fetch_ticker(symbol)
         price = ticker["last"]
         qty = amount_usdt / price
@@ -189,22 +216,23 @@ async def execute_entry(symbol: str, direction: int, amount_usdt: float,
         )
         fill_price = order.get("average", price)
         fill_qty = order.get("filled", qty)
-        print(f"  [LIVE] {side.upper()} {fill_qty:.6f} {symbol} @ {fill_price:.2f}")
+        logger.info("[LIVE] %s %.6f %s @ %.2f", side.upper(), fill_qty, symbol, fill_price)
         return {"price": fill_price, "qty": fill_qty}
     except Exception as e:
-        print(f"  [ERROR] Entry failed for {symbol}: {e}")
+        logger.error("Entry failed for %s: %s", symbol, e)
+        await notify(f"ERROR: Entry failed for {symbol}: {e}")
         return None
 
 
 async def execute_exit(symbol: str, direction: int, qty: float,
                        exec_: AsyncExecutor) -> dict | None:
     """Place exit order."""
-    side = "sell" if direction == 1 else "buy"  # opposite of entry
+    side = "sell" if direction == 1 else "buy"
 
     if DRY_RUN:
         ticker = await exec_.exchange.fetch_ticker(symbol)
         price = ticker["last"]
-        print(f"  [DRY] Close {side.upper()} {qty:.6f} {symbol} @ {price:.2f}")
+        logger.info("[DRY] Close %s %.6f %s @ %.2f", side.upper(), qty, symbol, price)
         return {"price": price}
 
     try:
@@ -212,21 +240,29 @@ async def execute_exit(symbol: str, direction: int, qty: float,
             symbol, "market", side, qty, params={"reduceOnly": True}
         )
         fill_price = order.get("average", order.get("price", 0))
-        print(f"  [LIVE] Close {side.upper()} {qty:.6f} {symbol} @ {fill_price:.2f}")
+        logger.info("[LIVE] Close %s %.6f %s @ %.2f", side.upper(), qty, symbol, fill_price)
         return {"price": fill_price}
     except Exception as e:
-        print(f"  [ERROR] Exit failed for {symbol}: {e}")
+        logger.error("Exit failed for %s: %s", symbol, e)
+        await notify(f"ERROR: Exit failed for {symbol}: {e}")
         return None
 
 
 # ── Main loop ───────────────────────────────────────────
 async def main():
-    print(f"{'='*50}")
-    print(f"  Live Bot ({'DRY RUN' if DRY_RUN else 'LIVE TRADING'})")
-    print(f"  Timeframe: {config.TIMEFRAME}")
-    print(f"  Symbols: {len(config.SYMBOLS)}")
-    print(f"  SL/TP: {config.SL_MULT}/{config.TP_MULT} ATR")
-    print(f"{'='*50}")
+    setup_logging(log_dir=config.LOG_DIR)
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    logger.info("=" * 50)
+    logger.info("Live Bot (%s)", "DRY RUN" if DRY_RUN else "LIVE TRADING")
+    logger.info("Timeframe: %s | Symbols: %d | SL/TP: %.1f/%.1f ATR",
+                config.TIMEFRAME, len(config.SYMBOLS), config.SL_MULT, config.TP_MULT)
+    logger.info("=" * 50)
+
+    await notify(f"Bot started ({'DRY RUN' if DRY_RUN else 'LIVE'}) | "
+                 f"{len(config.SYMBOLS)} symbols | {config.TIMEFRAME}")
 
     model_data = load_models()
     if not model_data:
@@ -240,30 +276,38 @@ async def main():
 
     try:
         cycle = 0
-        while True:
+        while not shutdown_event.is_set():
             cycle += 1
-            ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-            print(f"\n[{ts}] Cycle {cycle} | Equity: ${state['equity']:.2f} | "
-                  f"Open: {len(state['positions'])}")
+            logger.info("Cycle %d | Equity: $%.2f | Open: %d",
+                        cycle, state["equity"], len(state["positions"]))
 
             # Fetch BTC data (needed for altcoin features)
             btc_df = await exec_.fetch_ohlcv_full(
-                "BTC/USDT", config.TIMEFRAME, limit=600
+                "BTC/USDT", config.TIMEFRAME, limit=1200
             )
 
             for symbol in config.SYMBOLS:
+                if shutdown_event.is_set():
+                    break
                 try:
                     await process_symbol(symbol, exec_, state, model_data, btc_df)
                 except Exception as e:
-                    print(f"  [ERROR] {symbol}: {e}")
+                    logger.error("%s: %s", symbol, e)
                 await asyncio.sleep(0.3)
 
             save_state(state)
-            await asyncio.sleep(config.POLL_SECONDS)
 
-    except KeyboardInterrupt:
-        print("\nShutting down...")
+            # Wait for next cycle or shutdown signal
+            try:
+                await asyncio.wait_for(
+                    shutdown_event.wait(), timeout=config.POLL_SECONDS
+                )
+            except asyncio.TimeoutError:
+                pass  # Normal: no shutdown signal, continue
+
     finally:
+        logger.info("Shutting down...")
+        await notify("Bot shutting down")
         save_state(state)
         await exec_.close()
 
@@ -300,14 +344,12 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: dict,
         )
 
         if should_exit:
-            # Execute exit
             result = await execute_exit(symbol, pos["direction"], pos["qty"], exec_)
             if result:
                 actual_exit = result["price"]
             else:
-                actual_exit = exit_price  # fallback
+                actual_exit = exit_price
 
-            # Calculate PnL
             d = pos["direction"]
             gross_r = (actual_exit / pos["entry_price"] - 1.0) if d == 1 else \
                       (pos["entry_price"] - actual_exit) / pos["entry_price"]
@@ -330,9 +372,12 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: dict,
                 "ts": datetime.now(timezone.utc).isoformat(),
             }
             log_trade(trade_record)
-            print(f"  {symbol} EXIT ({reason}) {'L' if d == 1 else 'S'} "
-                  f"pnl=${pnl:+.2f} net_r={net_r:+.4f} "
-                  f"eq=${state['equity']:.2f}")
+
+            dir_str = "L" if d == 1 else "S"
+            logger.info("%s EXIT (%s) %s pnl=$%+.2f net_r=%+.4f eq=$%.2f",
+                        symbol, reason, dir_str, pnl, net_r, state["equity"])
+            await notify(f"EXIT {symbol} ({reason}) {dir_str} "
+                         f"pnl=${pnl:+.2f} eq=${state['equity']:.2f}")
 
             del positions[symbol]
             cooldowns[symbol] = config.COOLDOWN_BARS
@@ -359,7 +404,7 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: dict,
     # Ensure all required features exist
     missing = [c for c in feature_cols if c not in df_feat.columns]
     if missing:
-        print(f"  [WARN] {symbol}: {len(missing)} missing features, skipping")
+        logger.warning("%s: %d missing features, skipping", symbol, len(missing))
         return
 
     X_last = df_feat.iloc[[-1]][feature_cols].astype(float)
@@ -375,14 +420,16 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: dict,
 
     if no_trade_lo < p < no_trade_hi:
         return
-    if float(last["adx14"]) < config.MIN_ADX:
+    adx_val = last.get("adx14")
+    if adx_val is None or np.isnan(float(adx_val)) or float(adx_val) < config.MIN_ADX:
         return
     if p < tau_in:
         return
 
     # ── Direction (EMA200 filter) ──
     curr_close = float(last["close"])
-    curr_ema = float(last["ema200"])
+    ema_val = last.get("ema200")
+    curr_ema = float(ema_val) if ema_val is not None else np.nan
     direction = 1
     if config.ENABLE_SHORTS and config.USE_EMA_FILTER:
         if not np.isnan(curr_ema) and curr_close < curr_ema:
@@ -426,9 +473,10 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: dict,
     }
 
     dir_str = "LONG" if direction == 1 else "SHORT"
-    print(f"  {symbol} ENTRY {dir_str} @ {entry_price:.2f} "
-          f"SL={sl_price:.2f} TP={tp_price:.2f} "
-          f"p={p:.3f} edge={edge:.3f} amt=${bet_amt:.0f}")
+    logger.info("%s ENTRY %s @ %.2f SL=%.2f TP=%.2f p=%.3f edge=%.3f amt=$%.0f",
+                symbol, dir_str, entry_price, sl_price, tp_price, p, edge, bet_amt)
+    await notify(f"ENTRY {dir_str} {symbol} @ {entry_price:.2f} "
+                 f"SL={sl_price:.2f} TP={tp_price:.2f} amt=${bet_amt:.0f}")
 
 
 if __name__ == "__main__":

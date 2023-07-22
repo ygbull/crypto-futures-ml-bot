@@ -1,0 +1,26 @@
+services:
+  trading-bot:
+    build: .
+    container_name: crypto-bot
+    restart: unless-stopped
+    env_file:
+      - .env.production
+    volumes:
+      - ./models:/app/models:ro
+      - bot-logs:/app/logs
+      - bot-cache:/app/cache
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time; s=os.stat('/app/logs/bot_state.json'); exit(0 if time.time()-s.st_mtime < 300 else 1)"]
+      interval: 5m
+      timeout: 10s
+      retries: 3
+      start_period: 2m
+
+volumes:
+  bot-logs:
+  bot-cache:

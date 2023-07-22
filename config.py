@@ -92,7 +92,10 @@ if os.path.exists(_optuna_path):
     try:
         _opt = _json.load(open(_optuna_path))["params"]
         _XGB_DEFAULTS.update({k: v for k, v in _opt.items() if k in _XGB_DEFAULTS})
-        print(f"Loaded Optuna params (AUC: {_json.load(open(_optuna_path))['auc']:.4f})")
+        import logging as _logging
+        _logging.getLogger("config").info(
+            f"Loaded Optuna params (AUC: {_json.load(open(_optuna_path))['auc']:.4f})"
+        )
     except Exception:
         pass
 
@@ -122,7 +125,7 @@ EQUITY_RISK_FRACTION = 0.01
 BASE_BET = 150.0
 
 # ===== Runtime =====
-DRY_RUN = True  # Paper trading mode (no real orders)
+DRY_RUN = os.getenv("DRY_RUN", "true").lower() in ("true", "1", "yes")
 POLL_SECONDS = 60
 MODEL_DIR = "models"
 LOG_DIR = "logs"

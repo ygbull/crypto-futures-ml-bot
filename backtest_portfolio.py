@@ -20,8 +20,18 @@ from utils import symbol_to_filename
 MAX_CONCURRENT = 4
 EQUITY_PER_TRADE = 0.08       # 8% of equity per trade
 MAX_EQUITY_PER_TRADE = 0.15   # cap at 15% even with scaling
+FRAC_PER_TRADE = 0.02         # 2% of equity (flat fractional, no edge scaling)
 DD_CIRCUIT_BREAKER = 0.10     # halt if portfolio drops 10% from peak
 DD_COOLDOWN_BARS = 96 * config.BAR_MULT  # ~1 day cooldown after circuit breaker
+
+# Liquidity penalty: multiplier on slippage for less liquid alts
+LIQUIDITY_PENALTY = {
+    "BTC/USDT": 1.0, "ETH/USDT": 1.0,
+    "SOL/USDT": 1.2, "BNB/USDT": 1.1,
+    "XRP/USDT": 1.3, "ADA/USDT": 1.5,
+    "AVAX/USDT": 1.5, "LINK/USDT": 1.5,
+    "DOGE/USDT": 1.3, "LTC/USDT": 1.3,
+}
 
 # Correlation buckets: limit positions per bucket
 CORR_BUCKETS = {
@@ -52,7 +62,8 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
     """
     n = len(ds)
     candidates = []
-    slippage_series = config.SLIPPAGE_ALPHA * (ds["atr14"] / ds["close"])
+    liq_mult = LIQUIDITY_PENALTY.get(symbol, 1.0)
+    slippage_series = config.SLIPPAGE_ALPHA * (ds["atr14"] / ds["close"]) * liq_mult
 
     # --- Regime classification setup ---
     # Use BTC close prices to compute running peak and drawdown
@@ -118,6 +129,7 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
         exit_price = 0.0
         exit_reason = ""
         exit_i = -1
+        mae = 0.0  # max adverse excursion (worst unrealised return, negative)
 
         for bars_held in range(config.H):
             curr_idx = entry_i + bars_held
@@ -127,6 +139,13 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
             c_low = float(c_row["low"])
             c_high = float(c_row["high"])
             c_close = float(c_row["close"])
+
+            # Track MAE: worst unrealised return at bar low (long) / high (short)
+            if direction == 1:
+                bar_worst = (c_low / entry_price) - 1.0
+            else:
+                bar_worst = (entry_price - c_high) / entry_price
+            mae = min(mae, bar_worst)
 
             if direction == 1:
                 if c_low <= sl_price:
@@ -200,6 +219,7 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
             "direction": direction,
             "edge": edge,
             "net_r": net_r,
+            "mae": mae,
             "exit_reason": exit_reason,
             "bars_held": exit_i - entry_i,
             "regime": regime,
@@ -208,21 +228,25 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
     return candidates
 
 
-def run_portfolio_backtest(all_candidates, initial_equity=1000.0, compounding=False):
+def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"):
     """
     Walk through candidates chronologically, applying portfolio constraints.
     Trade outcomes (net_r) are pre-computed; only position sizing depends on equity.
 
-    compounding=False (fixed-bet mode): bet = BASE_BET * scale, capped at equity.
-    compounding=True: bet = equity * fraction (original behaviour).
+    sizing="fixed": bet = BASE_BET * scale, capped at equity.
+    sizing="compounding": bet = equity * edge-scaled fraction.
+    sizing="fractional": bet = equity * FRAC_PER_TRADE (flat 2%, no edge scaling).
     """
     equity = initial_equity
     peak_equity = equity
-    active = []  # {symbol, exit_time, bet_amt, net_r, ...}
+    active = []  # {symbol, exit_time, bet_amt, net_r, mae, ...}
     completed = []
     cooldown_until = {}  # symbol -> earliest next entry time
     circuit_breaker_until = None
     bar_minutes = 15
+
+    # Mark-to-market drawdown tracking
+    mtm_worst = 0.0  # worst mark-to-market drawdown ratio
 
     for cand in all_candidates:
         ts = cand["signal_time"]
@@ -250,6 +274,17 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, compounding=Fa
                 still_active.append(pos)
         active = still_active
 
+        # --- Mark-to-market DD estimate ---
+        # Approximate: at each signal time, compute worst-case unrealised PnL
+        # across all active positions using their MAE (worst intraday drawdown).
+        # This captures correlated multi-position drawdowns.
+        if active:
+            unrealised_worst = sum(pos["bet_amt"] * pos["mae"] for pos in active)
+            mtm_equity = equity + unrealised_worst
+            if peak_equity > 0:
+                mtm_dd = (mtm_equity - peak_equity) / peak_equity
+                mtm_worst = min(mtm_worst, mtm_dd)
+
         # Circuit breaker check
         if peak_equity > 0:
             dd = (equity - peak_equity) / peak_equity
@@ -276,13 +311,13 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, compounding=Fa
             continue
 
         # Position sizing
-        if compounding:
-            # Compounding: edge-scaled fraction of equity
+        if sizing == "compounding":
             raw_frac = EQUITY_PER_TRADE * cand["edge"] * config.POSITION_SIZE_SCALE
             frac = max(0.01, min(raw_frac, MAX_EQUITY_PER_TRADE))
             bet_amt = equity * frac
-        else:
-            # Fixed-bet: BASE_BET * scale, capped at current equity
+        elif sizing == "fractional":
+            bet_amt = equity * FRAC_PER_TRADE
+        else:  # "fixed"
             scale = max(0.1, min(cand["edge"] * config.POSITION_SIZE_SCALE,
                                  config.MAX_POSITION_SCALE))
             bet_amt = min(config.BASE_BET * scale, equity)
@@ -296,6 +331,7 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, compounding=Fa
             "exit_time": cand["exit_time"],
             "direction": cand["direction"],
             "net_r": cand["net_r"],
+            "mae": cand.get("mae", 0.0),
             "bet_amt": bet_amt,
             "exit_reason": cand["exit_reason"],
             "bars_held": cand["bars_held"],
@@ -318,18 +354,15 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, compounding=Fa
 
     if not completed:
         return {"n_trades": 0, "net_return": 0.0, "pf": 0.0, "sharpe": 0.0,
-                "max_dd": 0.0, "final_equity": initial_equity, "win_rate": 0.0}
+                "max_dd": 0.0, "mtm_dd": 0.0, "final_equity": initial_equity,
+                "win_rate": 0.0}
 
     pnls = np.array([t["pnl_usd"] for t in completed])
-    rets = np.array([t["net_r"] for t in completed])
     wins = pnls[pnls > 0]
     losses = pnls[pnls <= 0]
     pf = wins.sum() / -losses.sum() if losses.sum() < 0 else 99.9
 
     # --- Daily equity curve (includes flat days) ---
-    # Build day-by-day equity: on days with trade closures, equity changes;
-    # on days without, equity stays flat.
-    trade_dates = pd.to_datetime([t["entry_t"] for t in completed])
     first_day = all_candidates[0]["signal_time"]
     last_day = all_candidates[-1]["signal_time"]
     date_range = pd.date_range(
@@ -338,7 +371,6 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, compounding=Fa
         freq="D",
     )
 
-    # Map each trade's PnL to the day it closed (approximated by entry_t)
     daily_pnl = pd.Series(0.0, index=date_range)
     for t in completed:
         day = pd.Timestamp(t["entry_t"]).normalize()
@@ -348,11 +380,9 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, compounding=Fa
     daily_equity = initial_equity + daily_pnl.cumsum()
     daily_returns = daily_equity.pct_change().fillna(0.0)
 
-    # Sharpe on daily returns including flat days (standard method)
     sharpe = (daily_returns.mean() / daily_returns.std() * np.sqrt(252)) \
         if daily_returns.std() > 0 else 0.0
 
-    # Max DD on daily equity curve
     eq_peak = daily_equity.cummax()
     daily_dd = (daily_equity - eq_peak) / eq_peak
     max_dd = float(daily_dd.min())
@@ -364,6 +394,7 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, compounding=Fa
         "final_equity": equity,
         "sharpe": sharpe,
         "max_dd": max_dd,
+        "mtm_dd": float(mtm_worst),
         "win_rate": len(wins) / len(pnls),
         "trades": completed,
     }
@@ -386,6 +417,8 @@ def _print_result_block(result, label, sizing_desc):
     print(f"  Win Rate:      {result['win_rate']:.0%}")
     print(f"  Sharpe:        {result['sharpe']:.2f}")
     print(f"  Max Drawdown:  {result['max_dd']*100:.1f}%")
+    if "mtm_dd" in result and result["mtm_dd"] < 0:
+        print(f"  Mark-to-Mkt DD:{result['mtm_dd']*100:.1f}%  (intraday worst)")
 
 
 async def main():
@@ -454,52 +487,78 @@ async def main():
     all_candidates.sort(key=lambda x: x["signal_time"])
     print(f"\nTotal candidates: {len(all_candidates)}")
 
-    # --- Run backtest TWICE: fixed-bet (honest) and compounding (reference) ---
+    # --- Run backtest with 3 sizing modes ---
     result_fixed = run_portfolio_backtest(all_candidates, initial_equity=1000.0,
-                                         compounding=False)
+                                         sizing="fixed")
     result_compound = run_portfolio_backtest(all_candidates, initial_equity=1000.0,
-                                            compounding=True)
+                                            sizing="compounding")
+    result_frac = run_portfolio_backtest(all_candidates, initial_equity=1000.0,
+                                        sizing="fractional")
 
-    # Use fixed-bet as the primary result for breakdowns
-    result = result_fixed
+    # Use fractional as the primary result for breakdowns (most honest)
+    result = result_frac
 
     # ---- Side-by-side summary ----
     _print_result_block(
-        result_fixed, "FIXED-BET (honest)",
+        result_fixed, "FIXED-BET",
         f"BASE_BET=${config.BASE_BET:.0f} * edge-scale, cap at equity",
     )
     _print_result_block(
-        result_compound, "COMPOUNDING (reference)",
+        result_compound, "COMPOUNDING",
         f"{EQUITY_PER_TRADE*100:.0f}% of equity "
         f"(edge-scaled, cap {MAX_EQUITY_PER_TRADE*100:.0f}%)",
+    )
+    _print_result_block(
+        result_frac, "FRACTIONAL (most honest)",
+        f"{FRAC_PER_TRADE*100:.0f}% of equity per trade (flat, no edge scaling)",
     )
 
     print(f"\n{'='*60}")
     print(f"  SIDE-BY-SIDE COMPARISON")
     print(f"{'='*60}")
-    print(f"  {'Metric':<16} {'Fixed-Bet':>12} {'Compounding':>12}")
-    print(f"  {'-'*40}")
-    for key, fmt in [("n_trades", "{:>12d}"), ("net_return", "{:>+11.1f}%"),
-                     ("final_equity", "${:>10.0f}"), ("pf", "{:>12.2f}"),
-                     ("win_rate", "{:>11.0%}"), ("sharpe", "{:>12.2f}"),
-                     ("max_dd", "{:>+11.1f}%")]:
-        v1, v2 = result_fixed[key], result_compound[key]
-        if key in ("net_return", "max_dd"):
-            s1 = f"{v1*100:>+11.1f}%"
-            s2 = f"{v2*100:>+11.1f}%"
-        elif key == "win_rate":
-            s1 = f"{v1:>11.0%}"
-            s2 = f"{v2:>11.0%}"
-        elif key == "n_trades":
-            s1 = f"{v1:>12d}"
-            s2 = f"{v2:>12d}"
-        elif key == "final_equity":
-            s1 = f"${v1:>10.0f}"
-            s2 = f"${v2:>10.0f}"
+    print(f"  {'Metric':<16} {'Fixed-Bet':>12} {'Compound':>12} {'Fractional':>12}")
+    print(f"  {'-'*54}")
+    for key in ["n_trades", "net_return", "final_equity", "pf",
+                "win_rate", "sharpe", "max_dd", "mtm_dd"]:
+        vals = []
+        for r in [result_fixed, result_compound, result_frac]:
+            v = r.get(key, 0.0)
+            if key in ("net_return", "max_dd", "mtm_dd"):
+                vals.append(f"{v*100:>+11.1f}%")
+            elif key == "win_rate":
+                vals.append(f"{v:>11.0%}")
+            elif key == "n_trades":
+                vals.append(f"{v:>12d}")
+            elif key == "final_equity":
+                vals.append(f"${v:>10.0f}")
+            else:
+                vals.append(f"{v:>12.2f}")
+        print(f"  {key:<16} {vals[0]} {vals[1]} {vals[2]}")
+
+    # --- Stress test: worst case if all MAX_CONCURRENT positions hit SL ---
+    print(f"\n{'='*60}")
+    print(f"  STRESS TEST")
+    print(f"{'='*60}")
+    # Compute average SL loss from actual SL trades
+    if result["trades"]:
+        sl_trades = [t for t in result["trades"] if t["exit_reason"] == "SL"]
+        if sl_trades:
+            avg_sl_loss = np.mean([t["net_r"] for t in sl_trades])
         else:
-            s1 = f"{v1:>12.2f}"
-            s2 = f"{v2:>12.2f}"
-        print(f"  {key:<16} {s1} {s2}")
+            avg_sl_loss = -(config.SL_MULT * 0.01 + config.FEE_ENTRY + config.FEE_EXIT)
+    else:
+        avg_sl_loss = -(config.SL_MULT * 0.01 + config.FEE_ENTRY + config.FEE_EXIT)
+    # Fractional: if all MAX_CONCURRENT hit SL simultaneously
+    frac_loss = MAX_CONCURRENT * FRAC_PER_TRADE * avg_sl_loss
+    fixed_loss = MAX_CONCURRENT * config.BASE_BET * config.MAX_POSITION_SCALE * avg_sl_loss
+    print(f"  Scenario: all {MAX_CONCURRENT} positions hit SL simultaneously")
+    print(f"  Avg SL net_r:          {avg_sl_loss:+.4f}")
+    print(f"  Fractional ({FRAC_PER_TRADE*100:.0f}% ea): {frac_loss*100:+.1f}% of equity")
+    print(f"  Fixed-bet (worst):     ${fixed_loss:+.0f} "
+          f"(${config.BASE_BET * config.MAX_POSITION_SCALE:.0f} * {MAX_CONCURRENT})")
+    # Correlated crash: what if SL gap-through doubles the loss
+    crash_frac_loss = MAX_CONCURRENT * FRAC_PER_TRADE * avg_sl_loss * 2.0
+    print(f"  Correlated crash (2x): {crash_frac_loss*100:+.1f}% of equity (fractional)")
 
     # ---- Detailed breakdowns (using fixed-bet result) ----
     if "trades" in result and result["trades"]:
@@ -658,13 +717,18 @@ async def main():
                   f"{result_fixed['max_dd']*100:>+9.1f}%")
             print(f"  {'COMPOUNDING':<12} {result_compound['net_return']*100:>+9.1f}% "
                   f"{result_compound['max_dd']*100:>+9.1f}%")
-            print(f"\n  Model (fixed-bet) vs Equal-Weight B&H:")
-            print(f"    Return: {result_fixed['net_return']*100:+.1f}% vs "
+            print(f"  {'FRACTIONAL':<12} {result_frac['net_return']*100:>+9.1f}% "
+                  f"{result_frac['max_dd']*100:>+9.1f}%")
+            print(f"\n  Model (fractional) vs Equal-Weight B&H:")
+            print(f"    Return: {result_frac['net_return']*100:+.1f}% vs "
                   f"{eq_ret*100:+.1f}% "
-                  f"({result_fixed['net_return']*100 - eq_ret*100:+.1f}%)")
-            print(f"    Max DD: {result_fixed['max_dd']*100:.1f}% vs "
+                  f"({result_frac['net_return']*100 - eq_ret*100:+.1f}%)")
+            print(f"    Max DD: {result_frac['max_dd']*100:.1f}% vs "
                   f"{eq_dd*100:.1f}% "
-                  f"({result_fixed['max_dd']*100 - eq_dd*100:+.1f}%)")
+                  f"({result_frac['max_dd']*100 - eq_dd*100:+.1f}%)")
+            if result_frac.get("mtm_dd", 0) < 0:
+                print(f"    MtM DD: {result_frac['mtm_dd']*100:.1f}% "
+                      f"(mark-to-market, worst intraday)")
 
 
 if __name__ == "__main__":

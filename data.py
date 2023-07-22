@@ -1,9 +1,11 @@
 import ccxt.pro as ccxtpro
+import logging
 import pandas as pd
 import asyncio
 import os
 from typing import Optional, List, Dict
 
+logger = logging.getLogger("data")
 
 CACHE_DIR = os.path.join(os.path.dirname(__file__), "cache")
 
@@ -73,7 +75,7 @@ class AsyncExecutor:
             if not cached_df.empty:
                 last_cached_ts = int(cached_df["timestamp"].max().timestamp() * 1000)
                 fetch_since = last_cached_ts + 1
-                print(f"  📦 Cache: {len(cached_df)} candles for {symbol}")
+                logger.debug("Cache: %d candles for %s", len(cached_df), symbol)
 
         all_rows: List[list] = []
         remaining_needed = max(0, limit - len(cached_df))
@@ -98,7 +100,7 @@ class AsyncExecutor:
         if all_rows:
             new_df = pd.DataFrame(all_rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
             new_df["timestamp"] = pd.to_datetime(new_df["timestamp"], unit="ms", utc=True)
-            print(f"  🌐 Fetched {len(new_df)} new candles for {symbol}")
+            logger.debug("Fetched %d new candles for %s", len(new_df), symbol)
         else:
             new_df = pd.DataFrame()
 
@@ -132,7 +134,7 @@ class AsyncExecutor:
             if not cached_df.empty:
                 last_ts = int(cached_df["timestamp"].max().timestamp() * 1000)
                 fetch_since = last_ts + 1
-                print(f"  📦 Cache: {len(cached_df)} funding rates for {symbol}")
+                logger.debug("Cache: %d funding rates for %s", len(cached_df), symbol)
 
         if fetch_since is None:
             fetch_since = self.exchange.milliseconds() - (limit * 8 * 3600 * 1000)
@@ -147,7 +149,7 @@ class AsyncExecutor:
                     symbol, since=cur_since, limit=min(max_per_page, limit - len(all_rows))
                 )
             except Exception as e:
-                print(f"  ⚠️ Funding rate fetch failed for {symbol}: {e}")
+                logger.warning("Funding rate fetch failed for %s: %s", symbol, e)
                 break
 
             if not rates:
@@ -164,7 +166,7 @@ class AsyncExecutor:
         if all_rows:
             new_df = pd.DataFrame(all_rows, columns=["timestamp", "funding_rate"])
             new_df["timestamp"] = pd.to_datetime(new_df["timestamp"], unit="ms", utc=True)
-            print(f"  🌐 Fetched {len(new_df)} new funding rates for {symbol}")
+            logger.debug("Fetched %d new funding rates for %s", len(new_df), symbol)
         else:
             new_df = pd.DataFrame()
 
@@ -194,7 +196,7 @@ class AsyncExecutor:
             if not cached_df.empty:
                 last_ts = int(cached_df["timestamp"].max().timestamp() * 1000)
                 fetch_since = last_ts + 1
-                print(f"  📦 Cache: {len(cached_df)} OI records for {symbol}")
+                logger.debug("Cache: %d OI records for %s", len(cached_df), symbol)
 
         if fetch_since is None:
             tf_seconds = self.exchange.parse_timeframe(timeframe)
@@ -219,7 +221,7 @@ class AsyncExecutor:
                     limit=min(500, limit - len(all_rows)),
                 )
             except Exception as e:
-                print(f"  ⚠️ OI fetch failed for {symbol}: {e}")
+                logger.warning("OI fetch failed for %s: %s", symbol, e)
                 break
 
             if not records:
@@ -239,7 +241,7 @@ class AsyncExecutor:
         if all_rows:
             new_df = pd.DataFrame(all_rows, columns=["timestamp", "open_interest", "oi_value"])
             new_df["timestamp"] = pd.to_datetime(new_df["timestamp"], unit="ms", utc=True)
-            print(f"  🌐 Fetched {len(new_df)} new OI records for {symbol}")
+            logger.debug("Fetched %d new OI records for %s", len(new_df), symbol)
         else:
             new_df = pd.DataFrame()
 
@@ -313,7 +315,7 @@ class AsyncExecutor:
                 if all_rows:
                     new_df = pd.DataFrame(all_rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
                     new_df["timestamp"] = pd.to_datetime(new_df["timestamp"], unit="ms", utc=True)
-                    print(f"  🌐 {exch_id}: fetched {len(new_df)} candles for {symbol}")
+                    logger.debug("%s: fetched %d candles for %s", exch_id, len(new_df), symbol)
                 else:
                     new_df = pd.DataFrame()
 
@@ -326,7 +328,7 @@ class AsyncExecutor:
                 results[exch_id] = df
 
             except Exception as e:
-                print(f"  ⚠️ {exch_id} fetch failed for {symbol}: {e}")
+                logger.warning("%s fetch failed for %s: %s", exch_id, symbol, e)
                 results[exch_id] = pd.DataFrame()
 
         return results
