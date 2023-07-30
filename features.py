@@ -18,7 +18,12 @@ def add_features(
         funding_df: Optional[pd.DataFrame] = None,
         oi_df: Optional[pd.DataFrame] = None,
         cross_dfs: Optional[Dict[str, pd.DataFrame]] = None,
+        taker_vol_df: Optional[pd.DataFrame] = None,
+        ls_ratio_df: Optional[pd.DataFrame] = None,
         htf_dfs: Optional[Dict[str, pd.DataFrame]] = None,
+        dvol_df: Optional[pd.DataFrame] = None,
+        macro_df: Optional[pd.DataFrame] = None,
+        liq_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, List[str]]:
     """
     Feature engineering with BAR_MULT-scaled windows.
@@ -182,6 +187,91 @@ def add_features(
         feature_cols += ["oi_pct_chg", "oi_pct_chg_24", "oi_zscore", "oi_price_div"]
 
     # ──────────────────────────────────────────────────────
+    # TAKER BUY VOLUME FEATURES
+    # ──────────────────────────────────────────────────────
+    if taker_vol_df is not None and not taker_vol_df.empty:
+        tv = taker_vol_df[["timestamp", "taker_buy_vol", "total_vol"]].copy().sort_values("timestamp")
+        d = pd.merge_asof(d, tv, on="timestamp", direction="backward")
+
+        d["taker_buy_vol"] = d["taker_buy_vol"].fillna(0.0)
+        d["total_vol"] = d["total_vol"].fillna(0.0)
+        d["taker_buy_ratio"] = (d["taker_buy_vol"] / d["total_vol"].replace(0, np.nan)).fillna(0.5)
+        # Z-score of taker buy ratio
+        tbr_mean = d["taker_buy_ratio"].rolling(96 * M, min_periods=10).mean()
+        tbr_std = d["taker_buy_ratio"].rolling(96 * M, min_periods=10).std()
+        d["taker_buy_ratio_z"] = (d["taker_buy_ratio"] - tbr_mean) / tbr_std.replace(0, np.nan)
+        d["taker_buy_ratio_z"] = d["taker_buy_ratio_z"].fillna(0.0)
+
+        feature_cols += ["taker_buy_ratio", "taker_buy_ratio_z"]
+    else:
+        d["taker_buy_ratio"] = 0.5
+        d["taker_buy_ratio_z"] = 0.0
+        feature_cols += ["taker_buy_ratio", "taker_buy_ratio_z"]
+
+    # ──────────────────────────────────────────────────────
+    # LONG/SHORT RATIO FEATURES
+    # ──────────────────────────────────────────────────────
+    if ls_ratio_df is not None and not ls_ratio_df.empty:
+        ls = ls_ratio_df[["timestamp", "long_short_ratio"]].copy().sort_values("timestamp")
+        d = pd.merge_asof(d, ls, on="timestamp", direction="backward")
+
+        d["ls_ratio"] = d["long_short_ratio"].fillna(1.0)
+        d["ls_ratio_log"] = np.log(d["ls_ratio"].replace(0, np.nan)).fillna(0.0)
+        # Z-score over ~3 days of 15m bars
+        ls_mean = d["ls_ratio_log"].rolling(288 * M, min_periods=10).mean()
+        ls_std = d["ls_ratio_log"].rolling(288 * M, min_periods=10).std()
+        d["ls_ratio_z"] = (d["ls_ratio_log"] - ls_mean) / ls_std.replace(0, np.nan)
+        d["ls_ratio_z"] = d["ls_ratio_z"].fillna(0.0)
+
+        feature_cols += ["ls_ratio", "ls_ratio_log", "ls_ratio_z"]
+    else:
+        d["ls_ratio"] = 1.0
+        d["ls_ratio_log"] = d["ls_ratio_z"] = 0.0
+        feature_cols += ["ls_ratio", "ls_ratio_log", "ls_ratio_z"]
+
+    # ──────────────────────────────────────────────────────
+    # LIQUIDATION FEATURES
+    # ──────────────────────────────────────────────────────
+    if liq_df is not None and not liq_df.empty:
+        liq = liq_df[["timestamp", "total_liq_volume", "long_liq_volume",
+                       "short_liq_volume", "liq_count", "large_liq_count"]].copy()
+        liq = liq.sort_values("timestamp")
+        d = pd.merge_asof(d, liq, on="timestamp", direction="backward")
+
+        d["total_liq_volume"] = d["total_liq_volume"].fillna(0.0)
+        d["long_liq_volume"] = d["long_liq_volume"].fillna(0.0)
+        d["short_liq_volume"] = d["short_liq_volume"].fillna(0.0)
+        d["liq_count"] = d["liq_count"].fillna(0.0)
+        d["large_liq_count"] = d["large_liq_count"].fillna(0.0)
+
+        # Imbalance: which side is getting liquidated more
+        d["liq_imbalance"] = (d["long_liq_volume"] - d["short_liq_volume"]) / (d["total_liq_volume"] + 1.0)
+        # Z-score of total liquidation volume
+        lv_mean = d["total_liq_volume"].rolling(96 * M, min_periods=10).mean()
+        lv_std = d["total_liq_volume"].rolling(96 * M, min_periods=10).std()
+        d["liq_volume_z"] = (d["total_liq_volume"] - lv_mean) / lv_std.replace(0, np.nan)
+        d["liq_volume_z"] = d["liq_volume_z"].fillna(0.0)
+        # Liquidation intensity: liq count relative to normal volume
+        liq_intensity_raw = d["liq_count"] / (d["volume"] + 1.0)
+        li_mean = liq_intensity_raw.rolling(96 * M, min_periods=10).mean()
+        li_std = liq_intensity_raw.rolling(96 * M, min_periods=10).std()
+        d["liq_intensity"] = (liq_intensity_raw - li_mean) / li_std.replace(0, np.nan)
+        d["liq_intensity"] = d["liq_intensity"].fillna(0.0)
+        # Large liquidation ratio
+        d["large_liq_ratio"] = d["large_liq_count"] / (d["liq_count"] + 1.0)
+        # Price-liquidation divergence
+        d["liq_price_div"] = np.sign(d["r1"]) * np.sign(d["liq_imbalance"]) * -1.0
+        d["liq_price_div"] = d["liq_price_div"].fillna(0.0)
+
+        feature_cols += ["liq_imbalance", "liq_volume_z", "liq_intensity",
+                         "large_liq_ratio", "liq_price_div"]
+    else:
+        d["liq_imbalance"] = d["liq_volume_z"] = d["liq_intensity"] = 0.0
+        d["large_liq_ratio"] = d["liq_price_div"] = 0.0
+        feature_cols += ["liq_imbalance", "liq_volume_z", "liq_intensity",
+                         "large_liq_ratio", "liq_price_div"]
+
+    # ──────────────────────────────────────────────────────
     # CROSS-EXCHANGE SPREAD FEATURES
     # ──────────────────────────────────────────────────────
     if cross_dfs:
@@ -202,12 +292,15 @@ def add_features(
             d[f"spread_{exch_id}_z"] = (d[f"spread_{exch_id}"] - sp_mean) / sp_std.replace(0, np.nan)
             d[f"spread_{exch_id}_z"] = d[f"spread_{exch_id}_z"].fillna(0.0)
 
-            feature_cols += [f"spread_{exch_id}", f"spread_{exch_id}_z"]
+            # Spread rate-of-change (1-hour momentum of spread)
+            d[f"spread_{exch_id}_roc"] = d[f"spread_{exch_id}"].diff(4 * M).fillna(0.0)
+
+            feature_cols += [f"spread_{exch_id}", f"spread_{exch_id}_z", f"spread_{exch_id}_roc"]
     else:
         # Fill neutral
         for exch_id in config.CROSS_EXCHANGES:
-            d[f"spread_{exch_id}"] = d[f"spread_{exch_id}_z"] = 0.0
-            feature_cols += [f"spread_{exch_id}", f"spread_{exch_id}_z"]
+            d[f"spread_{exch_id}"] = d[f"spread_{exch_id}_z"] = d[f"spread_{exch_id}_roc"] = 0.0
+            feature_cols += [f"spread_{exch_id}", f"spread_{exch_id}_z", f"spread_{exch_id}_roc"]
 
     # ──────────────────────────────────────────────────────
     # BTC MARKET CONTEXT (for altcoins)
@@ -275,6 +368,14 @@ def add_features(
                 feature_cols.append(pfx + feat)
 
     # ──────────────────────────────────────────────────────
+    # OI × FUNDING INTERACTION
+    # ──────────────────────────────────────────────────────
+    # Rising OI + extreme positive funding = crowded long (squeeze risk)
+    d["oi_funding_interact"] = d["oi_pct_chg"] * d["funding_zscore"]
+    d["oi_funding_interact"] = d["oi_funding_interact"].fillna(0.0)
+    feature_cols.append("oi_funding_interact")
+
+    # ──────────────────────────────────────────────────────
     # ADVANCED VOLATILITY FEATURES
     # ──────────────────────────────────────────────────────
     # Garman-Klass volatility (uses OHLC, more efficient than close-to-close)
@@ -289,6 +390,68 @@ def add_features(
     d["vol_ratio_24_96"] = d["r1_vol_24"] / d["r1_vol_96"].replace(0, np.nan)
     d["vol_ratio_24_96"] = d["vol_ratio_24_96"].fillna(1.0)
     feature_cols.append("vol_ratio_24_96")
+
+    # ──────────────────────────────────────────────────────
+    # DERIBIT DVOL (crypto VIX)
+    # ──────────────────────────────────────────────────────
+    if dvol_df is not None and not dvol_df.empty:
+        dvol = dvol_df[["timestamp", "dvol"]].copy()
+        dvol = dvol.sort_values("timestamp")
+        d = pd.merge_asof(d, dvol, on="timestamp", direction="backward")
+        d["dvol"] = d["dvol"].ffill().fillna(50.0)  # neutral ~50% IV
+        d["dvol_z"] = (d["dvol"] - d["dvol"].rolling(96 * M, min_periods=1).mean()) / \
+                       d["dvol"].rolling(96 * M, min_periods=1).std().replace(0, 1)
+        d["dvol_change"] = d["dvol"].diff(4 * M)  # 1-hour change
+        d["dvol_change"] = d["dvol_change"].fillna(0.0)
+        d["dvol_z"] = d["dvol_z"].fillna(0.0)
+    else:
+        d["dvol"] = 50.0
+        d["dvol_z"] = 0.0
+        d["dvol_change"] = 0.0
+    feature_cols += ["dvol", "dvol_z", "dvol_change"]
+
+    # ──────────────────────────────────────────────────────
+    # MACRO REGIME (VIX, DXY, yield curve — daily, forward-filled)
+    # ──────────────────────────────────────────────────────
+    if macro_df is not None and not macro_df.empty:
+        macro = macro_df[["timestamp"] + [c for c in ["vix", "dxy", "yield_curve"] if c in macro_df.columns]].copy()
+        macro = macro.sort_values("timestamp")
+        d = pd.merge_asof(d, macro, on="timestamp", direction="backward")
+
+        # VIX
+        if "vix" in d.columns:
+            d["vix"] = d["vix"].ffill().fillna(20.0)
+            d["vix_z"] = (d["vix"] - d["vix"].rolling(96 * M * 5, min_periods=1).mean()) / \
+                          d["vix"].rolling(96 * M * 5, min_periods=1).std().replace(0, 1)
+            d["vix_z"] = d["vix_z"].fillna(0.0)
+        else:
+            d["vix"] = 20.0
+            d["vix_z"] = 0.0
+
+        # DXY rate of change (5-day)
+        if "dxy" in d.columns:
+            d["dxy"] = d["dxy"].ffill().fillna(100.0)
+            d["dxy_roc"] = d["dxy"].pct_change(96 * M * 5)  # 5-day change
+            d["dxy_roc"] = d["dxy_roc"].fillna(0.0)
+        else:
+            d["dxy_roc"] = 0.0
+
+        # Yield curve (10Y - 3M)
+        if "yield_curve" in d.columns:
+            d["yield_curve"] = d["yield_curve"].ffill().fillna(0.0)
+            d["yield_curve_z"] = (d["yield_curve"] - d["yield_curve"].rolling(96 * M * 20, min_periods=1).mean()) / \
+                                  d["yield_curve"].rolling(96 * M * 20, min_periods=1).std().replace(0, 1)
+            d["yield_curve_z"] = d["yield_curve_z"].fillna(0.0)
+        else:
+            d["yield_curve"] = 0.0
+            d["yield_curve_z"] = 0.0
+    else:
+        d["vix"] = 20.0
+        d["vix_z"] = 0.0
+        d["dxy_roc"] = 0.0
+        d["yield_curve"] = 0.0
+        d["yield_curve_z"] = 0.0
+    feature_cols += ["vix", "vix_z", "dxy_roc", "yield_curve", "yield_curve_z"]
 
     d = d.replace([np.inf, -np.inf], np.nan)
     d = d.dropna(subset=feature_cols).reset_index(drop=True)

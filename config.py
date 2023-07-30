@@ -82,6 +82,7 @@ _XGB_DEFAULTS = dict(
     objective="binary:logistic",
     eval_metric="logloss",
     tree_method="hist",
+    nthread=4,
     random_state=42,
 )
 
@@ -128,4 +129,5 @@ BASE_BET = 150.0
 DRY_RUN = os.getenv("DRY_RUN", "true").lower() in ("true", "1", "yes")
 POLL_SECONDS = 60
 MODEL_DIR = "models"
+PREPARED_DIR = "prepared"
 LOG_DIR = "logs"

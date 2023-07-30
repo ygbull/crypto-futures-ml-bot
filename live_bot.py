@@ -121,7 +121,7 @@ def load_models() -> dict:
 
 
 # ── Data fetching ───────────────────────────────────────
-async def fetch_symbol_data(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame):
+async def fetch_symbol_data(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame, macro_df: pd.DataFrame = None):
     """Fetch all data needed for feature computation (same as training)."""
     df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=1200)
     if df.empty or len(df) < 600:
@@ -138,6 +138,11 @@ async def fetch_symbol_data(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFr
     except Exception:
         cross = {}
 
+    taker_vol = await exec_.fetch_taker_volume(symbol, config.TIMEFRAME, limit=1200)
+    ls_ratio = await exec_.fetch_long_short_ratio(symbol, limit=200)
+    dvol = await exec_.fetch_dvol(currency=symbol.split("/")[0], limit=500)
+    liq = await exec_.fetch_liquidation_bars(symbol)
+
     htf_dfs = {}
     for tf in config.HTF_TIMEFRAMES:
         htf_dfs[tf] = await exec_.fetch_ohlcv_full(symbol, tf, limit=1200)
@@ -145,7 +150,9 @@ async def fetch_symbol_data(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFr
     btc_input = btc_df if symbol != "BTC/USDT" else None
     df_feat, feature_cols = add_features(
         df, btc_df=btc_input,
-        funding_df=funding, oi_df=oi, cross_dfs=cross, htf_dfs=htf_dfs,
+        funding_df=funding, oi_df=oi, cross_dfs=cross,
+        taker_vol_df=taker_vol, ls_ratio_df=ls_ratio, htf_dfs=htf_dfs,
+        dvol_df=dvol, macro_df=macro_df, liq_df=liq,
     )
     if df_feat.empty:
         return None
@@ -195,29 +202,57 @@ def check_exit(pos: dict, current_high: float, current_low: float,
     return False, 0.0, ""
 
 
+LIMIT_ORDER_WAIT_S = 30  # seconds to wait for limit fill before fallback
+
+
 async def execute_entry(symbol: str, direction: int, amount_usdt: float,
                         exec_: AsyncExecutor) -> dict | None:
-    """Place entry order. Returns fill info or None."""
+    """Place entry order. Tries post-only limit first, falls back to market."""
     side = "buy" if direction == 1 else "sell"
 
     if DRY_RUN:
         ticker = await exec_.exchange.fetch_ticker(symbol)
         price = ticker["last"]
         qty = amount_usdt / price
-        logger.info("[DRY] %s %.6f %s @ %.2f", side.upper(), qty, symbol, price)
+        logger.info("[DRY] %s %.6f %s @ %.2f (limit)", side.upper(), qty, symbol, price)
         return {"price": price, "qty": qty}
 
     try:
         ticker = await exec_.exchange.fetch_ticker(symbol)
-        price = ticker["last"]
-        qty = amount_usdt / price
+        # Place limit at bid (long) or ask (short) for maker fee
+        limit_price = ticker["bid"] if direction == 1 else ticker["ask"]
+        qty = amount_usdt / limit_price
+
+        order = await exec_.exchange.create_order(
+            symbol, "limit", side, qty, limit_price,
+            params={"postOnly": True}
+        )
+        order_id = order["id"]
+        logger.info("[LIVE] Limit %s %.6f %s @ %.2f (post-only)",
+                    side.upper(), qty, symbol, limit_price)
+
+        # Wait for fill
+        await asyncio.sleep(LIMIT_ORDER_WAIT_S)
+        order_status = await exec_.exchange.fetch_order(order_id, symbol)
+
+        if order_status["status"] == "closed":
+            fill_price = order_status.get("average", limit_price)
+            fill_qty = order_status.get("filled", qty)
+            logger.info("[LIVE] Limit filled %s @ %.2f (maker fee)", symbol, fill_price)
+            return {"price": fill_price, "qty": fill_qty}
+
+        # Not filled — cancel and use market
+        await exec_.exchange.cancel_order(order_id, symbol)
+        logger.info("[LIVE] Limit not filled, falling back to market for %s", symbol)
+
         order = await exec_.exchange.create_order(
             symbol, "market", side, qty
         )
-        fill_price = order.get("average", price)
+        fill_price = order.get("average", ticker["last"])
         fill_qty = order.get("filled", qty)
-        logger.info("[LIVE] %s %.6f %s @ %.2f", side.upper(), fill_qty, symbol, fill_price)
+        logger.info("[LIVE] Market fill %s @ %.2f (taker fee)", symbol, fill_price)
         return {"price": fill_price, "qty": fill_qty}
+
     except Exception as e:
         logger.error("Entry failed for %s: %s", symbol, e)
         await notify(f"ERROR: Entry failed for {symbol}: {e}")
@@ -285,12 +320,13 @@ async def main():
             btc_df = await exec_.fetch_ohlcv_full(
                 "BTC/USDT", config.TIMEFRAME, limit=1200
             )
+            macro_df = await exec_.fetch_macro_data(lookback_days=365)
 
             for symbol in config.SYMBOLS:
                 if shutdown_event.is_set():
                     break
                 try:
-                    await process_symbol(symbol, exec_, state, model_data, btc_df)
+                    await process_symbol(symbol, exec_, state, model_data, btc_df, macro_df)
                 except Exception as e:
                     logger.error("%s: %s", symbol, e)
                 await asyncio.sleep(0.3)
@@ -313,7 +349,7 @@ async def main():
 
 
 async def process_symbol(symbol: str, exec_: AsyncExecutor, state: dict,
-                         model_data: dict, btc_df: pd.DataFrame):
+                         model_data: dict, btc_df: pd.DataFrame, macro_df: pd.DataFrame = None):
     """Process one symbol: check exits, then check for new entry."""
     md = model_data.get(symbol)
     if md is None:
@@ -392,7 +428,7 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: dict,
         return
 
     # ── Fetch full data for signal generation ──
-    data = await fetch_symbol_data(symbol, exec_, btc_df)
+    data = await fetch_symbol_data(symbol, exec_, btc_df, macro_df)
     if data is None:
         return
     df_feat, all_feature_cols = data

@@ -256,7 +256,7 @@ def backtest_bidirectional_quant(
     }
 
 
-async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | None):
+async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | None, macro_df: pd.DataFrame | None = None):
     fname = symbol_to_filename(symbol)
     saved = load(f"{config.MODEL_DIR}/{fname}.joblib")
 
@@ -271,6 +271,10 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
         symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
         exchanges=config.CROSS_EXCHANGES
     )
+    taker_vol = await exec_.fetch_taker_volume(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
+    ls_ratio = await exec_.fetch_long_short_ratio(symbol, limit=5000)
+    dvol = await exec_.fetch_dvol(currency=symbol.split("/")[0], limit=5000)
+    liq = await exec_.fetch_liquidation_bars(symbol)
 
     # HTF data
     htf_dfs = {}
@@ -279,7 +283,9 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
 
     df_feat, feature_cols = add_features(
         df, btc_df=btc_df if symbol != "BTC/USDT" else None,
-        funding_df=funding, oi_df=oi, cross_dfs=cross, htf_dfs=htf_dfs,
+        funding_df=funding, oi_df=oi, cross_dfs=cross,
+        taker_vol_df=taker_vol, ls_ratio_df=ls_ratio, htf_dfs=htf_dfs,
+        dvol_df=dvol, macro_df=macro_df, liq_df=liq,
     )
 
     ds = add_trend_aligned_labels(
@@ -345,11 +351,12 @@ async def main():
     ensure_dir(config.MODEL_DIR)
     exec_ = AsyncExecutor(config.EXCHANGE_ID, config.API_KEY, config.API_SECRET, config.DEFAULT_MARKET_TYPE)
     btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
+    macro_df = await exec_.fetch_macro_data()
 
     try:
         print("\n=== Walk-Forward Backtest (Rolling Models) ===")
         for s in config.SYMBOLS:
-            await run_symbol(s, exec_, btc_df)
+            await run_symbol(s, exec_, btc_df, macro_df)
     finally:
         await exec_.close()
 

@@ -21,6 +21,27 @@ services:
       retries: 3
       start_period: 2m
 
+  liq-collector:
+    build:
+      context: .
+      dockerfile: Dockerfile.collector
+    container_name: crypto-liq-collector
+    restart: unless-stopped
+    volumes:
+      - bot-logs:/app/logs
+      - bot-cache:/app/cache
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import glob,os,time; files=glob.glob('/app/cache/*_liq.csv'); exit(0 if files and time.time()-max(os.stat(f).st_mtime for f in files)<1200 else 1)"]
+      interval: 5m
+      timeout: 10s
+      retries: 3
+      start_period: 20m
+
 volumes:
   bot-logs:
   bot-cache:

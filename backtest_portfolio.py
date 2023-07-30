@@ -4,15 +4,12 @@ Unified multi-symbol portfolio backtest.
 - Chronological portfolio walk-through with shared equity
 - Compounding, max concurrent, bucket limits, circuit breaker
 """
-import asyncio
+import json
 import numpy as np
 import pandas as pd
 from joblib import load
 
 import config
-from data import AsyncExecutor
-from features import add_features
-from labels import add_trend_aligned_labels
 from backtest import build_rolling_predictions
 from utils import symbol_to_filename
 
@@ -421,67 +418,51 @@ def _print_result_block(result, label, sizing_desc):
         print(f"  Mark-to-Mkt DD:{result['mtm_dd']*100:.1f}%  (intraday worst)")
 
 
-async def main():
-    exec_ = AsyncExecutor(config.EXCHANGE_ID, config.API_KEY, config.API_SECRET, config.DEFAULT_MARKET_TYPE)
-    btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
+def main():
+    PREPARED_DIR = config.PREPARED_DIR
 
     all_candidates = []
     bh_info = {}  # symbol -> (ds, test_start) for B&H comparison
     btc_ds_global = None   # BTC's labelled ds, used for regime classification
     btc_test_start = None
 
-    try:
-        for symbol in config.SYMBOLS:
-            fname = symbol_to_filename(symbol)
-            saved = load(f"{config.MODEL_DIR}/{fname}.joblib")
+    for symbol in config.SYMBOLS:
+        fname = symbol_to_filename(symbol)
+        parquet_path = f"{PREPARED_DIR}/{fname}.parquet"
+        meta_path = f"{PREPARED_DIR}/{fname}_meta.json"
+        model_path = f"{config.MODEL_DIR}/{fname}.joblib"
 
-            df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
-            if df.empty:
-                continue
-            funding = await exec_.fetch_funding_rates(symbol, limit=5000)
-            oi = await exec_.fetch_open_interest(symbol, timeframe="1h", limit=5000)
-            cross = await exec_.fetch_cross_exchange_ohlcv(
-                symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
-                exchanges=config.CROSS_EXCHANGES
-            )
-            htf_dfs = {}
-            for tf in config.HTF_TIMEFRAMES:
-                htf_dfs[tf] = await exec_.fetch_ohlcv_full(symbol, tf, limit=35000)
+        try:
+            ds = pd.read_parquet(parquet_path)
+            with open(meta_path) as f:
+                meta = json.load(f)
+        except FileNotFoundError:
+            print(f"  ⚠️ {symbol}: no prepared data, skipping")
+            continue
 
-            df_feat, feature_cols = add_features(
-                df, btc_df=btc_df if symbol != "BTC/USDT" else None,
-                funding_df=funding, oi_df=oi, cross_dfs=cross, htf_dfs=htf_dfs,
-            )
-            ds = add_trend_aligned_labels(
-                df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
-                config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT,
-                config.TIME_LIMIT_EARLY, config.STALE_THRESHOLD,
-            )
+        saved = load(model_path)
+        saved_feature_cols = saved.get("feature_cols", meta["feature_cols"])
+        models_list = saved["models_list"]
+        prob, base_rates = build_rolling_predictions(
+            ds, models_list, saved_feature_cols, embargo=config.H
+        )
 
-            saved_feature_cols = saved.get("feature_cols", feature_cols)
-            models_list = saved["models_list"]
-            prob, base_rates = build_rolling_predictions(
-                ds, models_list, saved_feature_cols, embargo=config.H
-            )
+        first_cutoff = min(m["cutoff_idx"] for m in models_list)
+        test_start = first_cutoff + config.H
 
-            first_cutoff = min(m["cutoff_idx"] for m in models_list)
-            test_start = first_cutoff + config.H
+        # Keep BTC ds for regime classification of other symbols
+        if symbol == "BTC/USDT":
+            btc_ds_global = ds
+            btc_test_start = test_start
 
-            # Keep BTC ds for regime classification of other symbols
-            if symbol == "BTC/USDT":
-                btc_ds_global = ds
-                btc_test_start = test_start
+        candidates = precompute_candidates(
+            symbol, ds, prob, base_rates, test_start,
+            btc_ds=btc_ds_global, btc_test_start=btc_test_start,
+        )
+        all_candidates.extend(candidates)
+        print(f"  {symbol}: {len(candidates)} candidates (test from bar {test_start})")
 
-            candidates = precompute_candidates(
-                symbol, ds, prob, base_rates, test_start,
-                btc_ds=btc_ds_global, btc_test_start=btc_test_start,
-            )
-            all_candidates.extend(candidates)
-            print(f"  {symbol}: {len(candidates)} candidates (test from bar {test_start})")
-
-            bh_info[symbol] = (ds, test_start)
-    finally:
-        await exec_.close()
+        bh_info[symbol] = (ds, test_start)
 
     # Sort by signal time
     all_candidates.sort(key=lambda x: x["signal_time"])
@@ -732,4 +713,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
