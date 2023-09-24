@@ -9,6 +9,9 @@ docker-compose.override.yml
 # Data cache
 /cache/
 
+# Prepared data (regenerate with prepare.py)
+/prepared/
+
 # Python
 __pycache__/
 *.pyc

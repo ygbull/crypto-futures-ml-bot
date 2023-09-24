@@ -209,6 +209,22 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
             else:
                 regime = "bear"
 
+        # --- Daily mark-to-market (EOD unrealized return per calendar day) ---
+        daily_mtm = {}
+        for b in range(max(1, exit_i - entry_i + 1)):
+            bi = entry_i + b
+            if bi >= n:
+                break
+            bar_date = pd.Timestamp(ds.iloc[bi]["timestamp"]).normalize()
+            bar_close = float(ds.iloc[bi]["close"])
+            if direction == 1:
+                unreal_gross = (bar_close / entry_price) - 1.0
+            else:
+                unreal_gross = (entry_price - bar_close) / entry_price
+            # Approximate unrealized net return (subtract entry+exit fees)
+            unreal_net = unreal_gross - (config.FEE_ENTRY + config.FEE_EXIT)
+            daily_mtm[bar_date] = unreal_net  # last bar of day wins
+
         candidates.append({
             "symbol": symbol,
             "signal_time": ds.iloc[i]["timestamp"],
@@ -220,6 +236,7 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
             "exit_reason": exit_reason,
             "bars_held": exit_i - entry_i,
             "regime": regime,
+            "daily_mtm": daily_mtm,
         })
 
     return candidates
@@ -258,11 +275,14 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
                 completed.append({
                     "symbol": pos["symbol"],
                     "entry_t": str(pos["signal_time"]),
+                    "exit_t": str(pos["exit_time"]),
                     "dir": "L" if pos["direction"] == 1 else "S",
                     "net_r": pos["net_r"], "pnl_usd": pnl, "equity": equity,
+                    "bet_amt": pos["bet_amt"],
                     "exit_reason": pos["exit_reason"],
                     "bars_held": pos["bars_held"],
                     "regime": pos.get("regime", "unknown"),
+                    "daily_mtm": pos.get("daily_mtm", {}),
                 })
                 cooldown_until[pos["symbol"]] = pos["exit_time"] + pd.Timedelta(
                     minutes=config.COOLDOWN_BARS * bar_minutes
@@ -333,6 +353,7 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
             "exit_reason": cand["exit_reason"],
             "bars_held": cand["bars_held"],
             "regime": cand.get("regime", "unknown"),
+            "daily_mtm": cand.get("daily_mtm", {}),
         })
 
     # Close remaining active positions
@@ -342,11 +363,14 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
         completed.append({
             "symbol": pos["symbol"],
             "entry_t": str(pos["signal_time"]),
+            "exit_t": str(pos["exit_time"]),
             "dir": "L" if pos["direction"] == 1 else "S",
             "net_r": pos["net_r"], "pnl_usd": pnl, "equity": equity,
+            "bet_amt": pos["bet_amt"],
             "exit_reason": pos["exit_reason"],
             "bars_held": pos["bars_held"],
             "regime": pos.get("regime", "unknown"),
+            "daily_mtm": pos.get("daily_mtm", {}),
         })
 
     if not completed:
@@ -359,22 +383,40 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
     losses = pnls[pnls <= 0]
     pf = wins.sum() / -losses.sum() if losses.sum() < 0 else 99.9
 
-    # --- Daily equity curve (includes flat days) ---
-    first_day = all_candidates[0]["signal_time"]
-    last_day = all_candidates[-1]["signal_time"]
-    date_range = pd.date_range(
-        start=pd.Timestamp(first_day).normalize(),
-        end=pd.Timestamp(last_day).normalize(),
-        freq="D",
+    # --- Daily mark-to-market equity curve ---
+    first_day = pd.Timestamp(all_candidates[0]["signal_time"]).normalize()
+    last_exit = max(
+        (pd.Timestamp(t["exit_t"]).normalize() for t in completed),
+        default=first_day,
     )
+    last_day = max(
+        pd.Timestamp(all_candidates[-1]["signal_time"]).normalize(),
+        last_exit,
+    )
+    date_range = pd.date_range(start=first_day, end=last_day, freq="D")
 
-    daily_pnl = pd.Series(0.0, index=date_range)
+    # Realized PnL attributed to exit date
+    exit_pnl = pd.Series(0.0, index=date_range)
     for t in completed:
-        day = pd.Timestamp(t["entry_t"]).normalize()
-        if day in daily_pnl.index:
-            daily_pnl.loc[day] += t["pnl_usd"]
+        exit_d = pd.Timestamp(t["exit_t"]).normalize()
+        if exit_d in exit_pnl.index:
+            exit_pnl.loc[exit_d] += t["pnl_usd"]
+    realized_eq = initial_equity + exit_pnl.cumsum()
 
-    daily_equity = initial_equity + daily_pnl.cumsum()
+    # Unrealized PnL for active positions (entry_d up to but not including exit_d)
+    unrealized = pd.Series(0.0, index=date_range)
+    for t in completed:
+        entry_d = pd.Timestamp(t["entry_t"]).normalize()
+        exit_d = pd.Timestamp(t["exit_t"]).normalize()
+        daily_mtm = t.get("daily_mtm", {})
+        bet_amt = t["bet_amt"]
+        day = entry_d
+        while day < exit_d:
+            if day in unrealized.index:
+                unrealized.loc[day] += bet_amt * daily_mtm.get(day, 0.0)
+            day += pd.Timedelta(days=1)
+
+    daily_equity = realized_eq + unrealized
     daily_returns = daily_equity.pct_change().fillna(0.0)
 
     sharpe = (daily_returns.mean() / daily_returns.std() * np.sqrt(252)) \
@@ -394,6 +436,7 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
         "mtm_dd": float(mtm_worst),
         "win_rate": len(wins) / len(pnls),
         "trades": completed,
+        "daily_returns": daily_returns,
     }
 
 
@@ -604,51 +647,35 @@ def main():
                 print(f"  {regime:<14} {len(rg):>6} {r_wr:>8.0%} "
                       f"{r_pf:>7.2f} ${r_pnl:>+9.0f}")
 
-        # --- Rolling 90-day Sharpe ---
+        # --- Rolling 90-day Sharpe (daily portfolio returns) ---
         print(f"\n  {'='*60}")
         print(f"  ROLLING 90-DAY SHARPE")
         print(f"  {'='*60}")
-        tdf_sorted = tdf.sort_values("entry_dt").reset_index(drop=True)
-        trade_dates = tdf_sorted["entry_dt"].values
-        trade_rets = tdf_sorted["net_r"].values
-        window_days = 90
-        window_td = np.timedelta64(window_days, "D")
-
-        sharpe_windows = []
-        # Slide over each trade as potential window start
-        n_trades = len(tdf_sorted)
-        for start_idx in range(n_trades):
-            start_date = trade_dates[start_idx]
-            end_date = start_date + window_td
-            # Find trades within the window
-            mask = (trade_dates >= start_date) & (trade_dates < end_date)
-            w_rets = trade_rets[mask]
-            if len(w_rets) < 5:  # need at least 5 trades for meaningful Sharpe
-                continue
-            w_std = w_rets.std()
-            if w_std > 0:
-                # Annualise: scale by trades/year within this window
-                days_span = (trade_dates[mask][-1] - start_date) / np.timedelta64(1, "D")
-                if days_span > 0:
-                    tpy = len(w_rets) / (days_span / 365.25)
+        daily_rets = result.get("daily_returns")
+        if daily_rets is not None and len(daily_rets) >= 90:
+            window = 90
+            sharpe_arr = []
+            for i in range(window, len(daily_rets)):
+                w = daily_rets.iloc[i - window:i]
+                if w.std() > 0:
+                    s = w.mean() / w.std() * np.sqrt(252)
                 else:
-                    tpy = 1.0
-                w_sharpe = w_rets.mean() / w_std * np.sqrt(tpy)
-            else:
-                w_sharpe = 0.0
-            sharpe_windows.append(w_sharpe)
+                    s = 0.0
+                sharpe_arr.append(s)
 
-        if sharpe_windows:
-            sw = np.array(sharpe_windows)
-            neg_count = int((sw < 0).sum())
-            print(f"  Windows evaluated: {len(sw)}")
-            print(f"  Min Sharpe:  {sw.min():.2f}")
-            print(f"  Max Sharpe:  {sw.max():.2f}")
-            print(f"  Mean Sharpe: {sw.mean():.2f}")
-            print(f"  Windows with Sharpe < 0: {neg_count} "
-                  f"({neg_count/len(sw)*100:.0f}%)")
+            if sharpe_arr:
+                sw = np.array(sharpe_arr)
+                neg_count = int((sw < 0).sum())
+                print(f"  Windows evaluated: {len(sw)}")
+                print(f"  Min Sharpe:  {sw.min():.2f}")
+                print(f"  Max Sharpe:  {sw.max():.2f}")
+                print(f"  Mean Sharpe: {sw.mean():.2f}")
+                print(f"  Windows with Sharpe < 0: {neg_count} "
+                      f"({neg_count/len(sw)*100:.0f}%)")
+            else:
+                print("  Not enough data for 90-day rolling Sharpe analysis.")
         else:
-            print("  Not enough trades for 90-day rolling Sharpe analysis.")
+            print("  Not enough data for 90-day rolling Sharpe analysis.")
 
     # Buy & Hold comparison for ALL symbols + equal-weight portfolio
     if bh_info:

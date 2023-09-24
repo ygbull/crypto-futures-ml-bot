@@ -55,15 +55,17 @@ def add_trend_aligned_labels(
 
         directions.append(direction)
 
-        # 2. Entry Setup
-        entry_price = open_arr[entry_idx]
+        # 2. Entry Setup (with slippage, matching backtest)
+        entry_raw = open_arr[entry_idx]
         decision_atr = atr_arr[decision_idx]
+        entry_slip = slippage_arr[entry_idx]
 
-        # Define Barriers based on Direction
         if direction == 1:  # LONG
+            entry_price = entry_raw * (1.0 + entry_slip)
             sl_price = entry_price - (decision_atr * sl_mult)
             tp_price = entry_price + (decision_atr * tp_mult)
         else:  # SHORT
+            entry_price = entry_raw * (1.0 - entry_slip)
             sl_price = entry_price + (decision_atr * sl_mult)  # Stop is ABOVE entry
             tp_price = entry_price - (decision_atr * tp_mult)  # Target is BELOW entry
 
@@ -81,7 +83,7 @@ def add_trend_aligned_labels(
 
             if direction == 1:  # LONG LOGIC
                 if c_low <= sl_price:
-                    exit_price = sl_price;
+                    exit_price = (sl_price + c_low) * 0.5;  # gap-through
                     exit_idx = curr;
                     reason = "SL";
                     break
@@ -93,7 +95,7 @@ def add_trend_aligned_labels(
             else:  # SHORT LOGIC
                 # Short Stop: High hits SL price
                 if c_high >= sl_price:
-                    exit_price = sl_price;
+                    exit_price = (sl_price + c_high) * 0.5;  # gap-through
                     exit_idx = curr;
                     reason = "SL";
                     break
