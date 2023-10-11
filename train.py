@@ -1,15 +1,22 @@
-"""Phase 3: Load prepared data → Feature selection → Train models."""
+"""Phase 3: Load prepared data → Feature selection → Train ensemble models."""
 
+import gc
 import json
 import os
+from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 from joblib import dump
 from xgboost import XGBClassifier
+from sklearn.metrics import roc_auc_score
 from concurrent.futures import ProcessPoolExecutor
 import multiprocessing as mp
 
 import config
+from ensemble import (
+    get_available_model_types, train_single_model as ensemble_train,
+    predict_ensemble, fit_calibrator,
+)
 from utils import ensure_dir, symbol_to_filename, save_json
 
 PREPARED_DIR = config.PREPARED_DIR
@@ -21,22 +28,20 @@ def purge_and_embargo(train_idx: np.ndarray, val_start: int, H: int):
 
 
 def train_single_model(X_train, y_train, X_val, y_val):
-    """Train one XGBoost model with early stopping. Returns (model, best_iter)."""
-    params = dict(config.XGB_PARAMS)
-    params["early_stopping_rounds"] = config.EARLY_STOPPING_ROUNDS
-
-    model = XGBClassifier(**params)
-    model.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
-    best_iter = getattr(model, "best_iteration", 0)
-    return model, best_iter
+    """Train one XGBoost model with early stopping (backward compat)."""
+    return ensemble_train("xgb", X_train, y_train, X_val, y_val)
 
 
 def train_symbol_rolling(symbol, ds, feature_cols):
     """
-    Rolling (expanding window) retraining.
-    Produces multiple models, each trained on data up to a cutoff point.
+    Rolling (expanding window) retraining with ensemble models.
+    Each window trains XGBoost + LightGBM + CatBoost, combines via rank averaging.
+    Includes isotonic calibration on the later portion of the validation set.
     """
-    print(f"\n=== Rolling training {symbol} ===")
+    print(f"\n=== Rolling ensemble training {symbol} ===")
+
+    model_types = get_available_model_types()
+    print(f"  Model types: {model_types}")
 
     X = ds[feature_cols].astype(float)
     y = ds["y"].astype(int)
@@ -68,25 +73,80 @@ def train_symbol_rolling(symbol, ds, feature_cols):
         if len(idx_train_p) < 1000:
             continue
 
-        X_train, y_train = X.iloc[idx_train_p], y.iloc[idx_train_p]
-        X_val, y_val = X.iloc[val_start:cutoff], y.iloc[val_start:cutoff]
+        X_train, y_train_arr = X.iloc[idx_train_p], y.iloc[idx_train_p]
 
-        model, best_iter = train_single_model(X_train, y_train, X_val, y_val)
+        # Split validation: 60% for early stopping, 40% for calibration
+        val_split = val_start + int(val_bars * 0.6)
+        X_val_es = X.iloc[val_start:val_split]
+        y_val_es = y.iloc[val_start:val_split]
+        X_val_cal = X.iloc[val_split:cutoff]
+        y_val_cal = y.iloc[val_split:cutoff]
 
-        window_base_rate = float(y.iloc[:max(1, cutoff - config.H)].mean())
+        # Train each model type
+        models_dict = {}
+        best_iters = {}
+        for mtype in model_types:
+            try:
+                model, best_iter = ensemble_train(
+                    mtype, X_train, y_train_arr, X_val_es, y_val_es
+                )
+                if model is not None:
+                    models_dict[mtype] = model
+                    best_iters[mtype] = best_iter
+            except Exception as e:
+                print(f"    {mtype} failed for window {cutoff}: {e}")
 
-        from sklearn.metrics import roc_auc_score
-        p_val = model.predict_proba(X_val)[:, 1]
+        if not models_dict:
+            print(f"    ⚠️ All model types failed for window {cutoff}")
+            continue
+
+        window_base_rate = float(y.iloc[:max(1, val_start)].mean())
+
+        # Compute ensemble AUC on early-stopping val set only (not calibration holdout)
+        X_val_full = X.iloc[val_start:val_split]
+        y_val_full = y.iloc[val_start:val_split]
+
+        # Store per-model validation CDFs for CDF-based rank averaging
+        val_cdfs = {}
+        for mtype, model in models_dict.items():
+            try:
+                mtype_probs = model.predict_proba(X_val_full.values)[:, 1]
+                val_cdfs[mtype] = np.sort(mtype_probs)
+            except Exception:
+                pass
+
+        ensemble_probs_val = predict_ensemble(models_dict, X_val_full, val_cdfs=val_cdfs)
         try:
-            auc = float(roc_auc_score(y_val, p_val))
+            auc = float(roc_auc_score(y_val_full, ensemble_probs_val))
         except ValueError:
             auc = 0.5
 
+        # Fit calibrator on calibration portion only (Train/live parity)
+        # Uses CDF-ranked predictions matching backtest and live inference
+        calibrator = None
+        subset_calibrators = {}
+        if config.CALIBRATE_PROBS and len(X_val_cal) >= 20:
+            cal_probs = predict_ensemble(models_dict, X_val_cal, val_cdfs=val_cdfs)
+            calibrator = fit_calibrator(cal_probs, y_val_cal.values)
+
+            # Fit per-subset calibrators for PREDICT_MODELS deployments
+            for mtype in models_dict:
+                subset = {mtype: models_dict[mtype]}
+                subset_cdfs = {mtype: val_cdfs[mtype]} if mtype in val_cdfs else {}
+                sub_probs = predict_ensemble(subset, X_val_cal, val_cdfs=subset_cdfs)
+                sub_cal = fit_calibrator(sub_probs, y_val_cal.values)
+                if sub_cal is not None:
+                    subset_calibrators[mtype] = sub_cal
+
         models_list.append({
             "cutoff_idx": cutoff,
-            "model": model,
+            "models": models_dict,        # {"xgb": model, "lgbm": model, ...}
+            "model": models_dict.get("xgb"),  # backward compat
+            "calibrator": calibrator,
+            "subset_calibrators": subset_calibrators,
+            "val_cdfs": val_cdfs,           # for live single-row rank prediction
             "base_rate": window_base_rate,
-            "best_iter": best_iter,
+            "best_iters": best_iters,
             "auc_val": auc,
             "train_size": len(X_train),
         })
@@ -96,14 +156,16 @@ def train_symbol_rolling(symbol, ds, feature_cols):
         return None
 
     aucs = [m["auc_val"] for m in models_list]
-    iters = [m["best_iter"] for m in models_list]
-    print(f"  Models: {len(models_list)} | AUC range: [{min(aucs):.3f}, {max(aucs):.3f}] | "
-          f"Trees range: [{min(iters)}, {max(iters)}]")
+    n_types = len(model_types)
+    print(f"  Windows: {len(models_list)} | {n_types} model types | "
+          f"AUC range: [{min(aucs):.3f}, {max(aucs):.3f}]")
 
     return {
         "models_list": models_list,
         "feature_cols": feature_cols,
         "base_rate": base_rate,
+        "trained_at": datetime.now(timezone.utc).isoformat(),
+        "model_types": model_types,
     }
 
 
@@ -151,6 +213,7 @@ def select_features(X, y, feature_cols):
     first_test = config.MIN_TRAIN_BARS + config.VAL_BARS
     safe_end = first_test - config.H
     sel_train_end = int(safe_end * 0.7)
+    sel_val_start = min(sel_train_end + config.H, safe_end)  # purge gap
     sel_val_end = safe_end
 
     X_sel = X.iloc[:safe_end]
@@ -177,7 +240,7 @@ def select_features(X, y, feature_cols):
     )
     quick_model.fit(
         X_sel[pruned].iloc[:sel_train_end], y_sel.iloc[:sel_train_end],
-        eval_set=[(X_sel[pruned].iloc[sel_train_end:sel_val_end], y_sel.iloc[sel_train_end:sel_val_end])],
+        eval_set=[(X_sel[pruned].iloc[sel_val_start:sel_val_end], y_sel.iloc[sel_val_start:sel_val_end])],
         verbose=False,
     )
 
@@ -188,7 +251,12 @@ def select_features(X, y, feature_cols):
     if len(selected) < 10:
         selected = pruned  # fallback
 
-    print(f"  Feature selection: {len(feature_cols)} → {len(pruned)} (corr prune) → {len(selected)} (importance) [using pre-test data only]")
+    # Enforce hard cap on feature count
+    if len(selected) > config.MAX_FEATURES_PER_MODEL:
+        imp_sorted = sorted(zip(pruned, importances), key=lambda x: x[1], reverse=True)
+        selected = [c for c, _ in imp_sorted[:config.MAX_FEATURES_PER_MODEL]]
+
+    print(f"  Feature selection: {len(feature_cols)} → {len(pruned)} (corr prune) → {len(selected)} (importance, max {config.MAX_FEATURES_PER_MODEL}) [using pre-test data only]")
     return selected
 
 
@@ -208,6 +276,12 @@ def load_and_train(symbol):
     y_all = ds["y"].astype(int)
     feature_cols = select_features(X_all, y_all, feature_cols)
 
+    # Strip alt-data features that cause train/serve skew (not available at inference)
+    ALT_DATA_FEATURES = {"fear_greed", "fear_greed_z", "fear_greed_change",
+                         "defi_tvl_change_7d", "defi_tvl_z",
+                         "hash_rate_roc_30d", "n_unique_addresses_roc_30d"}
+    feature_cols = [c for c in feature_cols if c not in ALT_DATA_FEATURES]
+
     if config.ROLLING_RETRAIN:
         result = train_symbol_rolling(symbol, ds, feature_cols)
     else:
@@ -225,6 +299,7 @@ def load_and_train(symbol):
         "rolling": config.ROLLING_RETRAIN,
         "base_rate": result.get("base_rate", 0.40),
         "feature_cols": feature_cols,
+        "trained_at": result.get("trained_at", datetime.now(timezone.utc).isoformat()),
     }
     if config.ROLLING_RETRAIN and "models_list" in result:
         train_meta["n_models"] = len(result["models_list"])
@@ -254,18 +329,29 @@ def main():
         print("❌ No prepared data found. Run: python prepare.py")
         return
 
-    n_workers = max(1, min(len(symbols), mp.cpu_count() // 4))
+    _nthread = config.XGB_PARAMS.get("nthread", 2)
+    n_workers = max(1, min(len(symbols), (mp.cpu_count() or 2) // max(2, _nthread)))
     print(f"{'=' * 60}")
-    print(f"TRAINING ({n_workers} workers, {'rolling' if config.ROLLING_RETRAIN else 'static'})")
+    print(f"TRAINING ({n_workers} worker{'s' if n_workers > 1 else ''}, "
+          f"{'rolling' if config.ROLLING_RETRAIN else 'static'}, nthread={_nthread})")
     print(f"{'=' * 60}")
 
-    with ProcessPoolExecutor(max_workers=n_workers) as pool:
-        futures = {s: pool.submit(load_and_train, s) for s in symbols}
-        for s, future in futures.items():
+    if n_workers == 1:
+        # Sequential mode: avoids fork overhead and memory doubling on low-core machines
+        for s in symbols:
             try:
-                future.result()
+                load_and_train(s)
             except Exception as e:
                 print(f"❌ {s} failed: {e}")
+            gc.collect()
+    else:
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            futures = {s: pool.submit(load_and_train, s) for s in symbols}
+            for s, future in futures.items():
+                try:
+                    future.result()
+                except Exception as e:
+                    print(f"❌ {s} failed: {e}")
 
     print("\n✅ All training complete.")
 

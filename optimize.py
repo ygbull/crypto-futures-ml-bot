@@ -13,7 +13,7 @@ import config
 from data import AsyncExecutor
 from features import add_features
 from labels import add_trend_aligned_labels
-from train import select_features
+from train import select_features, purge_and_embargo
 from utils import ensure_dir, symbol_to_filename, save_json
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -56,9 +56,7 @@ def objective(trial, ds, feature_cols):
         val_start = cutoff - val_bars
         train_end = val_start
         idx_train = np.arange(train_end)
-        # Purge
-        purge_cut = max(0, train_end - config.H)
-        idx_train = idx_train[idx_train < purge_cut]
+        idx_train = purge_and_embargo(idx_train, val_start=train_end, H=config.H)
         if len(idx_train) < 1000:
             continue
 
@@ -112,9 +110,10 @@ async def run_optimization(n_trials=60):
     )
 
     ds = add_trend_aligned_labels(
-        df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
+        df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT,
         config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT,
         config.TIME_LIMIT_EARLY, config.STALE_THRESHOLD,
+        config.STALE_VOL_SENSITIVITY,
     )
 
     # Feature selection first

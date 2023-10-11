@@ -7,12 +7,12 @@ def add_trend_aligned_labels(
         H: int,
         fee_entry: float,
         fee_exit: float,
-        fee_maker: float,
         slippage_alpha: float,
         sl_mult: float,
         tp_mult: float,
         time_limit_early: int = 0,
         stale_threshold: float = -0.003,
+        stale_vol_sensitivity: float = 0.0,
 ) -> pd.DataFrame:
     """
     Advanced Bi-Directional Labeling:
@@ -34,6 +34,9 @@ def add_trend_aligned_labels(
 
     slippage_factor = slippage_alpha * (d["atr14"] / d["close"])
     slippage_arr = slippage_factor.values
+
+    # Vol-regime for dynamic STALE threshold (0=low vol, 1=high vol)
+    vol_regime_arr = d["vol_regime_pct"].values if "vol_regime_pct" in d.columns else np.full(n, 0.5)
 
     labels = []
     directions = []  # Store '1' for Long, '-1' for Short to debug
@@ -113,7 +116,12 @@ def add_trend_aligned_labels(
                     float_r = (c_close / entry_price) - 1.0
                 else:
                     float_r = (entry_price - c_close) / entry_price
-                if float_r < stale_threshold:
+                # Vol-scaled threshold: tighter in high-vol (more noise), looser in low-vol
+                vol_pct = vol_regime_arr[curr] if curr < n else 0.5
+                if np.isnan(vol_pct):
+                    vol_pct = 0.5
+                adj_threshold = stale_threshold * (1.0 + stale_vol_sensitivity * (vol_pct - 0.5))
+                if float_r < adj_threshold:
                     exit_price = c_close;
                     exit_idx = curr;
                     reason = "STALE";
@@ -131,11 +139,9 @@ def add_trend_aligned_labels(
         # Entry Cost (Taker)
         cost_entry = fee_entry
 
-        # Exit Cost
-        if reason == "TP":
-            cost_exit = fee_maker; s_eff = 0.0
-        else:
-            cost_exit = fee_exit; s_eff = slippage_arr[exit_idx] if exit_idx < n else 0.0
+        # Exit Cost — all exits use taker fee (live uses market orders for all exits including TP)
+        cost_exit = fee_exit
+        s_eff = 0.0 if reason == "SL" else (slippage_arr[exit_idx] if exit_idx < n else 0.0)
 
         # Gross Return
         if direction == 1:

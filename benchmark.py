@@ -44,9 +44,10 @@ async def main():
                 funding_df=funding, oi_df=oi, cross_dfs=cross, htf_dfs=htf_dfs,
             )
             ds = add_trend_aligned_labels(
-                df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
+                df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT,
                 config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT,
                 config.TIME_LIMIT_EARLY, config.STALE_THRESHOLD,
+                config.STALE_VOL_SENSITIVITY,
             )
 
             saved_feature_cols = saved.get("feature_cols", feature_cols)
@@ -65,7 +66,7 @@ async def main():
             # Model result
             res = backtest_bidirectional_quant(
                 test_ds, test_prob, test_br, config.H,
-                config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
+                config.FEE_ENTRY, config.FEE_EXIT,
                 config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT, config.COOLDOWN_BARS,
             )
 

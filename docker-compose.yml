@@ -5,10 +5,15 @@ services:
     restart: unless-stopped
     env_file:
       - .env.production
+    environment:
+      - PREDICT_MODELS=lgbm
+    mem_limit: "2g"
+    memswap_limit: "2g"
+    cpus: 1.5
     volumes:
       - ./models:/app/models:ro
-      - bot-logs:/app/logs
-      - bot-cache:/app/cache
+      - ./logs:/app/logs
+      - ./cache:/app/cache
     logging:
       driver: json-file
       options:
@@ -27,9 +32,11 @@ services:
       dockerfile: Dockerfile.collector
     container_name: crypto-liq-collector
     restart: unless-stopped
+    mem_limit: "512m"
+    cpus: 0.3
     volumes:
-      - bot-logs:/app/logs
-      - bot-cache:/app/cache
+      - ./logs:/app/logs
+      - ./cache:/app/cache
     logging:
       driver: json-file
       options:
@@ -41,7 +48,3 @@ services:
       timeout: 10s
       retries: 3
       start_period: 20m
-
-volumes:
-  bot-logs:
-  bot-cache:

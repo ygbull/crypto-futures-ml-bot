@@ -5,6 +5,7 @@ from joblib import load
 
 import config
 from data import AsyncExecutor
+from ensemble import predict_ensemble, apply_calibrator
 from features import add_features
 from labels import add_trend_aligned_labels
 from utils import ensure_dir, symbol_to_filename
@@ -14,22 +15,20 @@ def build_rolling_predictions(ds, models_list, feature_cols, embargo=0):
     """
     Walk-forward prediction: for each bar, use the latest model
     whose cutoff_idx + embargo <= current bar. Simulates live rolling retraining.
-    Vectorized: predict in bulk per model segment.
-    embargo: number of bars to skip after each model's cutoff (prevents
-             validation label timing from drifting into predictions).
+
+    Supports ensemble models (multiple model types per window) and calibration.
+    Falls back to single-model prediction for backward compatibility.
     """
     n = len(ds)
-    X = ds[feature_cols].astype(float).values
+    X = ds[feature_cols].astype(float)
     prob = np.full(n, 0.5)
     base_rates = np.full(n, 0.40)
 
-    # Sort models by cutoff
     sorted_models = sorted(models_list, key=lambda m: m["cutoff_idx"])
 
     if not sorted_models:
         return prob, base_rates
 
-    # Build segments: each model covers [cutoff+embargo, next_cutoff+embargo)
     for idx, m in enumerate(sorted_models):
         seg_start = m["cutoff_idx"] + embargo
         if idx + 1 < len(sorted_models):
@@ -41,8 +40,38 @@ def build_rolling_predictions(ds, models_list, feature_cols, embargo=0):
             continue
 
         seg_end = min(seg_end, n)
-        X_seg = X[seg_start:seg_end]
-        prob[seg_start:seg_end] = m["model"].predict_proba(X_seg)[:, 1]
+        X_seg = X.iloc[seg_start:seg_end]
+
+        # Ensemble prediction (rank averaging across model types)
+        if "models" in m and isinstance(m["models"], dict):
+            # Filter by PREDICT_MODELS to match live bot behavior
+            models_seg = {k: v for k, v in m["models"].items()
+                          if k in config.PREDICT_MODELS and v is not None}
+            if not models_seg:
+                continue
+            seg_probs = predict_ensemble(models_seg, X_seg, val_cdfs=m.get("val_cdfs"))
+        elif "model" in m and m["model"] is not None:
+            # Backward compat: single XGBoost model
+            seg_probs = m["model"].predict_proba(X_seg.values)[:, 1]
+        else:
+            continue
+
+        # Apply calibration if available (use subset calibrator when running fewer models)
+        calibrator = m.get("calibrator")
+        if "models" in m and isinstance(m["models"], dict):
+            all_types = set(m["models"].keys())
+            active_types = set(models_seg.keys()) if "models_seg" in dir() else all_types
+            if active_types != all_types:
+                subset_cals = m.get("subset_calibrators", {})
+                if len(active_types) == 1:
+                    single_type = next(iter(active_types))
+                    calibrator = subset_cals.get(single_type)
+                else:
+                    calibrator = None
+        if calibrator is not None and config.CALIBRATE_PROBS:
+            seg_probs = apply_calibrator(calibrator, seg_probs)
+
+        prob[seg_start:seg_end] = seg_probs
         base_rates[seg_start:seg_end] = m["base_rate"]
 
     return prob, base_rates
@@ -55,7 +84,6 @@ def backtest_bidirectional_quant(
         H: int,
         fee_entry: float,
         fee_exit: float,
-        fee_maker: float,
         slippage_alpha: float,
         sl_mult: float,
         tp_mult: float,
@@ -78,7 +106,7 @@ def backtest_bidirectional_quant(
     ts_arr = ds["timestamp"].values if "timestamp" in ds.columns else None
 
     # Minutes per bar (for funding settlement counting)
-    bar_minutes = 15  # 15m timeframe
+    bar_minutes = config.BAR_MINUTES
 
     i = 0
     while i < n - (1 + H):
@@ -115,6 +143,9 @@ def backtest_bidirectional_quant(
             raw_scale = edge * config.POSITION_SIZE_SCALE
             scale = max(0.1, min(raw_scale, config.MAX_POSITION_SCALE))
             bet_amt = min(base_bet * scale, equity)
+            if bet_amt < 10.0:  # minimum viable trade size (matches backtest_portfolio.py)
+                i += 1
+                continue
 
             entry_i = i + 1
             entry_time = ds.loc[entry_i, "timestamp"]
@@ -164,7 +195,11 @@ def backtest_bidirectional_quant(
 
                 if bars_held >= config.TIME_LIMIT_EARLY:
                     float_r = (c_close / entry_price - 1.0) if direction == 1 else (entry_price - c_close) / entry_price
-                    if float_r < config.STALE_THRESHOLD:
+                    vol_pct = float(c_row.get("vol_regime_pct", 0.5)) if "vol_regime_pct" in ds.columns else 0.5
+                    if np.isnan(vol_pct):
+                        vol_pct = 0.5
+                    adj_stale = config.STALE_THRESHOLD * (1.0 + config.STALE_VOL_SENSITIVITY * (vol_pct - 0.5))
+                    if float_r < adj_stale:
                         exit_price, exit_i, exit_reason = c_close, curr_idx, "STALE"; break
 
             if exit_reason == "":
@@ -174,9 +209,9 @@ def backtest_bidirectional_quant(
                 else:
                     exit_price, exit_reason = float(ds.iloc[-1]["close"]), "FORCE"
 
-            # Exit slippage (not for TP limit orders)
-            s_eff = float(slippage_series.iloc[exit_i]) if (exit_i < n and exit_reason != "TP") else 0.0
-            cost_exit = fee_maker if exit_reason == "TP" else fee_exit
+            # Exit slippage (all exits use market orders in live, including TP)
+            s_eff = 0.0 if exit_reason == "SL" else (float(slippage_series.iloc[exit_i]) if exit_i < n else 0.0)
+            cost_exit = fee_exit  # all exits use taker fee (live uses market orders)
 
             gross_r = (exit_price / entry_price - 1.0) if direction == 1 else (entry_price - exit_price) / entry_price
             net_r = gross_r - (fee_entry + cost_exit + s_eff)
@@ -190,6 +225,8 @@ def backtest_bidirectional_quant(
                 n_settlements = hold_minutes / 480.0  # 480 min = 8 hours
                 # Average funding rate over holding period
                 avg_funding = float(np.nanmean(funding_arr[entry_i:exit_i + 1]))
+                if np.isnan(avg_funding):
+                    avg_funding = 0.0
                 if direction == 1:
                     net_r -= n_settlements * avg_funding   # longs pay
                 else:
@@ -289,9 +326,10 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
     )
 
     ds = add_trend_aligned_labels(
-        df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
+        df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT,
         config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT,
         config.TIME_LIMIT_EARLY, config.STALE_THRESHOLD,
+        config.STALE_VOL_SENSITIVITY,
     )
 
     # Use the feature_cols from training (after feature selection)
@@ -334,7 +372,7 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
 
     res = backtest_bidirectional_quant(
         test_ds, test_prob, test_br,
-        config.H, config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
+        config.H, config.FEE_ENTRY, config.FEE_EXIT,
         config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT, config.COOLDOWN_BARS,
     )
 
@@ -349,7 +387,7 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
 
 async def main():
     ensure_dir(config.MODEL_DIR)
-    exec_ = AsyncExecutor(config.EXCHANGE_ID, config.API_KEY, config.API_SECRET, config.DEFAULT_MARKET_TYPE)
+    exec_ = AsyncExecutor(config.EXCHANGE_ID, config.API_KEY, config.API_SECRET, config.DEFAULT_MARKET_TYPE, use_pro=False)
     btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
     macro_df = await exec_.fetch_macro_data()
 

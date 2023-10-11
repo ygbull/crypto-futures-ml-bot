@@ -87,7 +87,26 @@ async def fetch_macro(exec_):
         return pd.DataFrame()
 
 
-def prepare_symbol(symbol, data, btc_df, macro_df):
+async def fetch_alt_data(exec_):
+    """Fetch alternative data sources (shared across symbols)."""
+    print("  Fetching alt data (Fear&Greed, DeFi TVL, on-chain)...", flush=True)
+    fear_greed, defi_tvl, hash_rate, addresses = await asyncio.gather(
+        _safe_fetch(exec_.fetch_fear_greed(), "Fear&Greed"),
+        _safe_fetch(exec_.fetch_defi_tvl(), "DeFi TVL"),
+        _safe_fetch(exec_.fetch_blockchain_info("hash-rate"), "Hash Rate"),
+        _safe_fetch(exec_.fetch_blockchain_info("n-unique-addresses"), "Active Addresses"),
+    )
+    blockchain_df = {}
+    if hash_rate is not None and not hash_rate.empty:
+        blockchain_df["hash_rate"] = hash_rate
+    if addresses is not None and not addresses.empty:
+        blockchain_df["n_unique_addresses"] = addresses
+    print(f"  ✅ Alt data ready", flush=True)
+    return fear_greed, defi_tvl, blockchain_df
+
+
+def prepare_symbol(symbol, data, btc_df, macro_df,
+                    fear_greed_df=None, defi_tvl_df=None, blockchain_df=None):
     """Feature engineering + labeling for one symbol. Save to parquet."""
     print(f"  Preparing {symbol}...", flush=True)
 
@@ -103,13 +122,17 @@ def prepare_symbol(symbol, data, btc_df, macro_df):
         dvol_df=data["dvol"],
         macro_df=macro_df,
         liq_df=data["liq"],
+        fear_greed_df=fear_greed_df,
+        defi_tvl_df=defi_tvl_df,
+        blockchain_df=blockchain_df,
     )
 
     ds = add_trend_aligned_labels(
         df_feat, config.H,
-        config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
+        config.FEE_ENTRY, config.FEE_EXIT,
         config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT,
         config.TIME_LIMIT_EARLY, config.STALE_THRESHOLD,
+        config.STALE_VOL_SENSITIVITY,
     )
 
     if len(ds) < config.MIN_TRAIN_ROWS:
@@ -148,6 +171,7 @@ async def main():
             "BTC OHLCV", timeout=FETCH_TIMEOUT_OHLCV,
         )
         macro_df = await fetch_macro(exec_)
+        fear_greed_df, defi_tvl_df, blockchain_df = await fetch_alt_data(exec_)
 
         sem = asyncio.Semaphore(3)
 

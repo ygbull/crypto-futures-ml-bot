@@ -107,3 +107,123 @@ def test_garman_klass_features():
     assert "gk_vol_24" in feature_cols
     assert "gk_vol_96" in feature_cols
     assert "vol_ratio_24_96" in feature_cols
+
+
+def test_gk_vol_no_nan_extreme_body():
+    """H5: GK vol should not produce NaN even when bodies dominate wicks."""
+    n = 5000
+    np.random.seed(99)
+    timestamps = pd.date_range("2023-01-01", periods=n, freq="15min")
+    # Large body relative to wick: high barely above max(open,close), low barely below min
+    opens = 100.0 + np.cumsum(np.random.normal(0, 0.5, n))
+    closes = opens + np.random.uniform(2, 5, n)  # always big positive body
+    highs = np.maximum(opens, closes) + 0.01      # tiny upper wick
+    lows = np.minimum(opens, closes) - 0.01       # tiny lower wick
+    df = pd.DataFrame({
+        "timestamp": timestamps,
+        "open": opens, "high": highs, "low": lows, "close": closes,
+        "volume": np.random.uniform(1000, 10000, n),
+    })
+    result, feature_cols = add_features(df)
+    warmup = 96 * config.BAR_MULT
+    post_warmup = result.iloc[warmup:]
+    assert post_warmup["gk_vol_24"].isna().sum() == 0, "gk_vol_24 has NaN after warmup"
+    assert post_warmup["gk_vol_96"].isna().sum() == 0, "gk_vol_96 has NaN after warmup"
+
+
+def test_dvol_gk_ratio_not_clipped():
+    """H4: dvol_gk_ratio should not be pinned at 10.0 with realistic data."""
+    n = 5000
+    np.random.seed(42)
+    timestamps = pd.date_range("2023-01-01", periods=n, freq="15min")
+    prices = 100.0 + np.cumsum(np.random.normal(0, 0.3, n))
+    prices = np.maximum(prices, 10.0)
+    df = pd.DataFrame({
+        "timestamp": timestamps,
+        "open": prices,
+        "high": prices + np.random.uniform(0, 2.0, n),
+        "low": prices - np.random.uniform(0, 2.0, n),
+        "close": prices + np.random.normal(0, 0.2, n),
+        "volume": np.random.uniform(1000, 10000, n),
+    })
+    dvol = pd.DataFrame({
+        "timestamp": pd.date_range("2023-01-01", periods=n, freq="15min"),
+        "dvol": np.full(n, 50.0),  # 50% annualized IV, typical BTC
+    })
+    result, feature_cols = add_features(df, dvol_df=dvol)
+    warmup = 96 * config.BAR_MULT + 10
+    ratio = result["dvol_gk_ratio"].iloc[warmup:]
+    median_ratio = ratio.median()
+    assert 0.1 < median_ratio < 5.0, f"dvol_gk_ratio median={median_ratio:.2f}, expected 0.1-5.0 (not pinned at 10)"
+
+
+def test_funding_windows_scaled_by_bar_mult():
+    """H11: Funding feature windows should be scaled by BAR_MULT."""
+    n = 5000
+    np.random.seed(42)
+    timestamps = pd.date_range("2023-01-01", periods=n, freq="15min")
+    prices = 100.0 + np.cumsum(np.random.normal(0, 0.3, n))
+    prices = np.maximum(prices, 10.0)
+    df = pd.DataFrame({
+        "timestamp": timestamps,
+        "open": prices,
+        "high": prices + np.random.uniform(0, 2.0, n),
+        "low": prices - np.random.uniform(0, 2.0, n),
+        "close": prices + np.random.normal(0, 0.2, n),
+        "volume": np.random.uniform(1000, 10000, n),
+    })
+    # Create funding with distinct rates per 8h settlement
+    funding_ts = pd.date_range("2023-01-01", periods=200, freq="8h")
+    funding_rates = np.tile([0.01, 0.02, 0.03, 0.04], 50)
+    funding = pd.DataFrame({"timestamp": funding_ts, "funding_rate": funding_rates})
+    result, feature_cols = add_features(df, funding_df=funding)
+    # funding_delta_3 should be diff over 3 settlements (3*8*M bars), not 3 bars
+    # With scaled windows, the delta should capture changes across settlements
+    assert "funding_delta_3" in feature_cols
+    delta_3 = result["funding_delta_3"]
+    # After warmup, there should be nonzero deltas (different funding rates 3 settlements apart)
+    warmup = 3 * 8 * config.BAR_MULT + 10
+    nonzero_frac = (delta_3.iloc[warmup:].abs() > 1e-10).mean()
+    assert nonzero_frac > 0.01, f"funding_delta_3 is mostly zero ({nonzero_frac:.3f}), windows likely not scaled"
+
+
+# ── Bug Audit 2026-03-26: Feature Warmup Parity ──
+
+def test_dxy_roc_nonzero_with_sufficient_bars():
+    """BUG-4 regression: dxy_roc must be non-zero when given enough bars.
+    With <1921 bars, pct_change(1920) produces all NaN -> fillna(0.0).
+    With >=LIVE_OHLCV_LIMIT bars, the last row must have a real value."""
+    n = config.LIVE_OHLCV_LIMIT
+    df = _make_ohlcv(n=n)
+
+    # Create synthetic macro_df with non-constant DXY values
+    macro = pd.DataFrame({
+        "timestamp": df["timestamp"],
+        "dxy": 100.0 + np.cumsum(np.random.RandomState(42).normal(0, 0.01, n)),
+        "vix": 20.0 + np.random.RandomState(42).normal(0, 2.0, n),
+        "yield_curve": 0.5 + np.random.RandomState(42).normal(0, 0.1, n),
+    })
+
+    result, feature_cols = add_features(df, macro_df=macro)
+    assert "dxy_roc" in feature_cols
+
+    last_dxy_roc = result["dxy_roc"].iloc[-1]
+    assert last_dxy_roc != 0.0, \
+        f"dxy_roc is 0.0 on last row with {n} bars -- pct_change(1920) needs 1921 rows"
+
+
+def test_dxy_roc_all_zero_with_insufficient_bars():
+    """Documents the original bug: with 1200 bars, dxy_roc is always 0.0."""
+    n = 1200
+    df = _make_ohlcv(n=n)
+
+    macro = pd.DataFrame({
+        "timestamp": df["timestamp"],
+        "dxy": 100.0 + np.cumsum(np.random.RandomState(42).normal(0, 0.01, n)),
+        "vix": 20.0,
+        "yield_curve": 0.5,
+    })
+
+    result, feature_cols = add_features(df, macro_df=macro)
+    assert (result["dxy_roc"] == 0.0).all(), \
+        "Expected all-zero dxy_roc with only 1200 bars (pct_change(1920) needs 1921)"

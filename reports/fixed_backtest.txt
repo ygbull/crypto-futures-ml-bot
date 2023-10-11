@@ -1,0 +1,347 @@
+/path/to/project:502: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vix_z"] = (d["vix"] - d["vix"].rolling(96 * M * 5, min_periods=1).mean()) / \
+/path/to/project:512: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dxy_roc"] = d["dxy"].pct_change(96 * M * 5)  # 5-day change
+/path/to/project:520: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["yield_curve_z"] = (d["yield_curve"] - d["yield_curve"].rolling(96 * M * 20, min_periods=1).mean()) / \
+/path/to/project:547: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed"] = 0.5
+/path/to/project:548: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_z"] = 0.0
+/path/to/project:549: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_change"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:592: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["flow_proxy"] = d["oi_pct_chg"] * (d["taker_buy_ratio"] - 0.5)
+/path/to/project:448: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["trend_vol_interact"] = (d["trendiness"] * (1.0 - d["vol_regime_pct"])).fillna(0.0)
+/path/to/project:458: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_24"] = gk.rolling(24 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:459: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_96"] = gk.rolling(96 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:463: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vol_ratio_24_96"] = d["r1_vol_24"] / d["r1_vol_96"].replace(0, np.nan)
+/path/to/project:481: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol"] = 50.0
+/path/to/project:482: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_z"] = 0.0
+/path/to/project:483: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_change"] = 0.0
+/path/to/project:488: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_gk_ratio"] = (d["dvol"] / _gk_annual.replace(0, np.nan)).fillna(1.0).clip(0.1, 10.0)
+/path/to/project:502: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vix_z"] = (d["vix"] - d["vix"].rolling(96 * M * 5, min_periods=1).mean()) / \
+/path/to/project:512: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dxy_roc"] = d["dxy"].pct_change(96 * M * 5)  # 5-day change
+/path/to/project:520: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["yield_curve_z"] = (d["yield_curve"] - d["yield_curve"].rolling(96 * M * 20, min_periods=1).mean()) / \
+/path/to/project:547: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed"] = 0.5
+/path/to/project:548: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_z"] = 0.0
+/path/to/project:549: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_change"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:592: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["flow_proxy"] = d["oi_pct_chg"] * (d["taker_buy_ratio"] - 0.5)
+/path/to/project:448: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["trend_vol_interact"] = (d["trendiness"] * (1.0 - d["vol_regime_pct"])).fillna(0.0)
+/path/to/project:458: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_24"] = gk.rolling(24 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:459: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_96"] = gk.rolling(96 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:463: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vol_ratio_24_96"] = d["r1_vol_24"] / d["r1_vol_96"].replace(0, np.nan)
+/path/to/project:481: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol"] = 50.0
+/path/to/project:482: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_z"] = 0.0
+/path/to/project:483: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_change"] = 0.0
+/path/to/project:488: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_gk_ratio"] = (d["dvol"] / _gk_annual.replace(0, np.nan)).fillna(1.0).clip(0.1, 10.0)
+/path/to/project:502: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vix_z"] = (d["vix"] - d["vix"].rolling(96 * M * 5, min_periods=1).mean()) / \
+/path/to/project:512: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dxy_roc"] = d["dxy"].pct_change(96 * M * 5)  # 5-day change
+/path/to/project:520: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["yield_curve_z"] = (d["yield_curve"] - d["yield_curve"].rolling(96 * M * 20, min_periods=1).mean()) / \
+/path/to/project:547: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed"] = 0.5
+/path/to/project:548: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_z"] = 0.0
+/path/to/project:549: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_change"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:592: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["flow_proxy"] = d["oi_pct_chg"] * (d["taker_buy_ratio"] - 0.5)
+/path/to/project:448: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["trend_vol_interact"] = (d["trendiness"] * (1.0 - d["vol_regime_pct"])).fillna(0.0)
+/path/to/project:458: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_24"] = gk.rolling(24 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:459: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_96"] = gk.rolling(96 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:463: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vol_ratio_24_96"] = d["r1_vol_24"] / d["r1_vol_96"].replace(0, np.nan)
+/path/to/project:481: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol"] = 50.0
+/path/to/project:482: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_z"] = 0.0
+/path/to/project:483: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_change"] = 0.0
+/path/to/project:488: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_gk_ratio"] = (d["dvol"] / _gk_annual.replace(0, np.nan)).fillna(1.0).clip(0.1, 10.0)
+/path/to/project:502: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vix_z"] = (d["vix"] - d["vix"].rolling(96 * M * 5, min_periods=1).mean()) / \
+/path/to/project:512: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dxy_roc"] = d["dxy"].pct_change(96 * M * 5)  # 5-day change
+/path/to/project:520: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["yield_curve_z"] = (d["yield_curve"] - d["yield_curve"].rolling(96 * M * 20, min_periods=1).mean()) / \
+/path/to/project:547: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed"] = 0.5
+/path/to/project:548: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_z"] = 0.0
+/path/to/project:549: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_change"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:592: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["flow_proxy"] = d["oi_pct_chg"] * (d["taker_buy_ratio"] - 0.5)
+/path/to/project:448: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["trend_vol_interact"] = (d["trendiness"] * (1.0 - d["vol_regime_pct"])).fillna(0.0)
+/path/to/project:458: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_24"] = gk.rolling(24 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:459: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_96"] = gk.rolling(96 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:463: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vol_ratio_24_96"] = d["r1_vol_24"] / d["r1_vol_96"].replace(0, np.nan)
+/path/to/project:481: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol"] = 50.0
+/path/to/project:482: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_z"] = 0.0
+/path/to/project:483: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_change"] = 0.0
+/path/to/project:488: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_gk_ratio"] = (d["dvol"] / _gk_annual.replace(0, np.nan)).fillna(1.0).clip(0.1, 10.0)
+/path/to/project:502: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vix_z"] = (d["vix"] - d["vix"].rolling(96 * M * 5, min_periods=1).mean()) / \
+/path/to/project:512: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dxy_roc"] = d["dxy"].pct_change(96 * M * 5)  # 5-day change
+/path/to/project:520: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["yield_curve_z"] = (d["yield_curve"] - d["yield_curve"].rolling(96 * M * 20, min_periods=1).mean()) / \
+/path/to/project:547: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed"] = 0.5
+/path/to/project:548: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_z"] = 0.0
+/path/to/project:549: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_change"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:592: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["flow_proxy"] = d["oi_pct_chg"] * (d["taker_buy_ratio"] - 0.5)
+/path/to/project:448: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["trend_vol_interact"] = (d["trendiness"] * (1.0 - d["vol_regime_pct"])).fillna(0.0)
+/path/to/project:458: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_24"] = gk.rolling(24 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:459: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_96"] = gk.rolling(96 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:463: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vol_ratio_24_96"] = d["r1_vol_24"] / d["r1_vol_96"].replace(0, np.nan)
+/path/to/project:481: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol"] = 50.0
+/path/to/project:482: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_z"] = 0.0
+/path/to/project:483: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_change"] = 0.0
+/path/to/project:488: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_gk_ratio"] = (d["dvol"] / _gk_annual.replace(0, np.nan)).fillna(1.0).clip(0.1, 10.0)
+/path/to/project:502: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vix_z"] = (d["vix"] - d["vix"].rolling(96 * M * 5, min_periods=1).mean()) / \
+/path/to/project:512: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dxy_roc"] = d["dxy"].pct_change(96 * M * 5)  # 5-day change
+/path/to/project:520: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["yield_curve_z"] = (d["yield_curve"] - d["yield_curve"].rolling(96 * M * 20, min_periods=1).mean()) / \
+/path/to/project:547: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed"] = 0.5
+/path/to/project:548: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_z"] = 0.0
+/path/to/project:549: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_change"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:592: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["flow_proxy"] = d["oi_pct_chg"] * (d["taker_buy_ratio"] - 0.5)
+/path/to/project:448: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["trend_vol_interact"] = (d["trendiness"] * (1.0 - d["vol_regime_pct"])).fillna(0.0)
+/path/to/project:458: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_24"] = gk.rolling(24 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:459: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_96"] = gk.rolling(96 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:463: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vol_ratio_24_96"] = d["r1_vol_24"] / d["r1_vol_96"].replace(0, np.nan)
+/path/to/project:481: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol"] = 50.0
+/path/to/project:482: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_z"] = 0.0
+/path/to/project:483: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_change"] = 0.0
+/path/to/project:488: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_gk_ratio"] = (d["dvol"] / _gk_annual.replace(0, np.nan)).fillna(1.0).clip(0.1, 10.0)
+/path/to/project:502: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vix_z"] = (d["vix"] - d["vix"].rolling(96 * M * 5, min_periods=1).mean()) / \
+/path/to/project:512: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dxy_roc"] = d["dxy"].pct_change(96 * M * 5)  # 5-day change
+/path/to/project:520: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["yield_curve_z"] = (d["yield_curve"] - d["yield_curve"].rolling(96 * M * 20, min_periods=1).mean()) / \
+/path/to/project:547: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed"] = 0.5
+/path/to/project:548: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_z"] = 0.0
+/path/to/project:549: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_change"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:592: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["flow_proxy"] = d["oi_pct_chg"] * (d["taker_buy_ratio"] - 0.5)
+/path/to/project:448: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["trend_vol_interact"] = (d["trendiness"] * (1.0 - d["vol_regime_pct"])).fillna(0.0)
+/path/to/project:458: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_24"] = gk.rolling(24 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:459: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_96"] = gk.rolling(96 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:463: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vol_ratio_24_96"] = d["r1_vol_24"] / d["r1_vol_96"].replace(0, np.nan)
+/path/to/project:481: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol"] = 50.0
+/path/to/project:482: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_z"] = 0.0
+/path/to/project:483: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_change"] = 0.0
+/path/to/project:488: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_gk_ratio"] = (d["dvol"] / _gk_annual.replace(0, np.nan)).fillna(1.0).clip(0.1, 10.0)
+/path/to/project:502: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vix_z"] = (d["vix"] - d["vix"].rolling(96 * M * 5, min_periods=1).mean()) / \
+/path/to/project:512: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dxy_roc"] = d["dxy"].pct_change(96 * M * 5)  # 5-day change
+/path/to/project:520: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["yield_curve_z"] = (d["yield_curve"] - d["yield_curve"].rolling(96 * M * 20, min_periods=1).mean()) / \
+/path/to/project:547: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed"] = 0.5
+/path/to/project:548: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_z"] = 0.0
+/path/to/project:549: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_change"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:592: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["flow_proxy"] = d["oi_pct_chg"] * (d["taker_buy_ratio"] - 0.5)
+/path/to/project:448: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["trend_vol_interact"] = (d["trendiness"] * (1.0 - d["vol_regime_pct"])).fillna(0.0)
+/path/to/project:458: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_24"] = gk.rolling(24 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:459: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["gk_vol_96"] = gk.rolling(96 * M).mean().clip(lower=0).pipe(np.sqrt)
+/path/to/project:463: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vol_ratio_24_96"] = d["r1_vol_24"] / d["r1_vol_96"].replace(0, np.nan)
+/path/to/project:481: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol"] = 50.0
+/path/to/project:482: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_z"] = 0.0
+/path/to/project:483: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_change"] = 0.0
+/path/to/project:488: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dvol_gk_ratio"] = (d["dvol"] / _gk_annual.replace(0, np.nan)).fillna(1.0).clip(0.1, 10.0)
+/path/to/project:502: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["vix_z"] = (d["vix"] - d["vix"].rolling(96 * M * 5, min_periods=1).mean()) / \
+/path/to/project:512: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["dxy_roc"] = d["dxy"].pct_change(96 * M * 5)  # 5-day change
+/path/to/project:520: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["yield_curve_z"] = (d["yield_curve"] - d["yield_curve"].rolling(96 * M * 20, min_periods=1).mean()) / \
+/path/to/project:547: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed"] = 0.5
+/path/to/project:548: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_z"] = 0.0
+/path/to/project:549: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["fear_greed_change"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:565: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:585: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d[roc_col] = 0.0
+/path/to/project:592: PerformanceWarning: DataFrame is highly fragmented.  This is usually the result of calling `frame.insert` many times, which has poor performance.  Consider joining all columns at once using pd.concat(axis=1) instead. To get a de-fragmented frame, use `newframe = frame.copy()`
+  d["flow_proxy"] = d["oi_pct_chg"] * (d["taker_buy_ratio"] - 0.5)
+
+
+=== Walk-Forward Backtest (Rolling Models) ===
+  BTC/USDT test bars: 110146 | prob range: [0.000, 1.000] | mean br: 0.450 | threshold: 0.500
+BTC/USDT   Trd:702 Net:  -5.6% PF:0.92 WR:48% Sharpe:-0.42 MaxDD:-16.5% Eq:$944 [SL:283 TP:306 STALE:52 TIME:61]
+  SOL/USDT test bars: 110143 | prob range: [0.000, 1.000] | mean br: 0.452 | threshold: 0.502
+SOL/USDT   Trd:576 Net:  -1.0% PF:0.99 WR:49% Sharpe:-0.02 MaxDD:-13.9% Eq:$990 [SL:237 TP:257 STALE:57 TIME:25]
+  BNB/USDT test bars: 110144 | prob range: [0.000, 1.000] | mean br: 0.445 | threshold: 0.495
+BNB/USDT   Trd:665 Net:  -7.2% PF:0.90 WR:47% Sharpe:-0.43 MaxDD:-19.0% Eq:$928 [SL:291 TP:295 STALE:51 TIME:28]
+  DOGE/USDT test bars: 110145 | prob range: [0.000, 1.000] | mean br: 0.433 | threshold: 0.483
+DOGE/USDT  Trd:768 Net:  +3.1% PF:1.02 WR:49% Sharpe:0.14 MaxDD:-14.5% Eq:$1031 [SL:294 TP:341 TIME:45 STALE:88]
+  XRP/USDT test bars: 110145 | prob range: [0.000, 1.000] | mean br: 0.436 | threshold: 0.486
+XRP/USDT   Trd:684 Net: +12.9% PF:1.16 WR:51% Sharpe:0.74 MaxDD:-7.1% Eq:$1129 [TP:307 SL:265 STALE:62 TIME:50]
+  ADA/USDT test bars: 110146 | prob range: [0.000, 1.000] | mean br: 0.440 | threshold: 0.490
+ADA/USDT   Trd:624 Net:  +6.8% PF:1.08 WR:51% Sharpe:0.40 MaxDD:-9.5% Eq:$1068 [STALE:59 TP:285 SL:241 TIME:39]
+  AVAX/USDT test bars: 110147 | prob range: [0.000, 1.000] | mean br: 0.459 | threshold: 0.509
+AVAX/USDT  Trd:733 Net:  +6.6% PF:1.06 WR:50% Sharpe:0.32 MaxDD:-11.6% Eq:$1066 [TP:337 SL:300 STALE:52 TIME:44]
+  LINK/USDT test bars: 110147 | prob range: [0.000, 1.000] | mean br: 0.446 | threshold: 0.496
+LINK/USDT  Trd:468 Net:  -0.5% PF:0.99 WR:49% Sharpe:-0.01 MaxDD:-10.4% Eq:$995 [TP:206 SL:180 STALE:50 TIME:32]
+  LTC/USDT test bars: 110148 | prob range: [0.000, 1.000] | mean br: 0.432 | threshold: 0.482
+LTC/USDT   Trd:473 Net:  -1.1% PF:0.98 WR:47% Sharpe:-0.07 MaxDD:-13.2% Eq:$989 [TP:203 SL:195 TIME:28 STALE:47]

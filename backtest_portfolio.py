@@ -2,9 +2,11 @@
 Unified multi-symbol portfolio backtest.
 - Pre-computes trade outcomes per symbol (same logic as backtest.py)
 - Chronological portfolio walk-through with shared equity
-- Compounding, max concurrent, bucket limits, circuit breaker
+- Compounding, max concurrent, bucket limits, gradual drawdown scaling
+- Kelly sizing, volatility targeting, dynamic correlation limits
 """
 import json
+from collections import deque
 import numpy as np
 import pandas as pd
 from joblib import load
@@ -14,36 +16,83 @@ from backtest import build_rolling_predictions
 from utils import symbol_to_filename
 
 # --- Portfolio config ---
-MAX_CONCURRENT = 4
+MAX_CONCURRENT = config.MAX_CONCURRENT
 EQUITY_PER_TRADE = 0.08       # 8% of equity per trade
 MAX_EQUITY_PER_TRADE = 0.15   # cap at 15% even with scaling
 FRAC_PER_TRADE = 0.02         # 2% of equity (flat fractional, no edge scaling)
-DD_CIRCUIT_BREAKER = 0.10     # halt if portfolio drops 10% from peak
-DD_COOLDOWN_BARS = 96 * config.BAR_MULT  # ~1 day cooldown after circuit breaker
 
-# Liquidity penalty: multiplier on slippage for less liquid alts
-LIQUIDITY_PENALTY = {
-    "BTC/USDT": 1.0, "ETH/USDT": 1.0,
-    "SOL/USDT": 1.2, "BNB/USDT": 1.1,
-    "XRP/USDT": 1.3, "ADA/USDT": 1.5,
-    "AVAX/USDT": 1.5, "LINK/USDT": 1.5,
-    "DOGE/USDT": 1.3, "LTC/USDT": 1.3,
-}
-
-# Correlation buckets: limit positions per bucket
-CORR_BUCKETS = {
-    "btc_corr": ["BTC/USDT", "ETH/USDT", "SOL/USDT", "AVAX/USDT", "LINK/USDT"],
-    "alt_major": ["BNB/USDT", "XRP/USDT", "ADA/USDT"],
-    "meme_old": ["DOGE/USDT", "LTC/USDT"],
-}
-MAX_PER_BUCKET = 2
+MAX_PER_BUCKET = config.MAX_PER_BUCKET
+get_bucket = config.get_bucket
 
 
-def get_bucket(symbol):
-    for bucket, syms in CORR_BUCKETS.items():
-        if symbol in syms:
-            return bucket
-    return "other"
+# ── Risk management helpers ──────────────────────────────
+
+
+def compute_kelly_fraction(recent_trades):
+    """Half-Kelly sizing from rolling trade outcomes. Returns bet fraction of equity."""
+    if len(recent_trades) < config.KELLY_LOOKBACK:
+        return FRAC_PER_TRADE  # cold start: flat 2% until enough history
+
+    wins = [t for t in recent_trades if t > 0]
+    losses = [t for t in recent_trades if t <= 0]
+
+    if not wins or not losses:
+        return config.KELLY_MIN_FRAC
+
+    p = len(wins) / len(recent_trades)
+    avg_win = np.mean(wins)
+    avg_loss = abs(np.mean(losses))
+
+    if avg_loss == 0:
+        return config.KELLY_MIN_FRAC
+
+    b = avg_win / avg_loss  # payoff ratio
+    q = 1.0 - p
+    kelly_f = (p * b - q) / b  # full Kelly
+    half_kelly = kelly_f / 2.0
+
+    return max(config.KELLY_MIN_FRAC, min(half_kelly, config.KELLY_MAX_FRAC))
+
+
+def compute_vol_scale(daily_returns_deque):
+    """Scale factor to target constant annualized volatility."""
+    if len(daily_returns_deque) < 10:
+        return 1.0  # not enough data, use default sizing
+
+    rets = np.array(daily_returns_deque)
+    realized_vol = float(np.std(rets, ddof=1) * np.sqrt(252))
+
+    if realized_vol <= 0 or np.isnan(realized_vol):
+        return 1.0
+
+    scale = config.TARGET_VOL / realized_vol
+    return max(config.VOL_SCALE_MIN, min(scale, config.VOL_SCALE_MAX))
+
+
+def compute_dd_scale(equity, peak_equity):
+    """Gradual drawdown scaling. Returns multiplier [0.0, 1.0]."""
+    if peak_equity <= 0:
+        return 1.0
+
+    dd = (equity - peak_equity) / peak_equity  # negative when in drawdown
+
+    if dd >= 0:
+        return 1.0
+    elif dd > config.DD_REDUCE_START:
+        # Not yet at reduction threshold
+        return 1.0
+    elif dd > config.DD_REDUCE_FULL:
+        # Linear reduction from 1.0 at DD_REDUCE_START to 0.25 at DD_REDUCE_FULL
+        span = config.DD_REDUCE_FULL - config.DD_REDUCE_START  # negative span
+        frac = (dd - config.DD_REDUCE_START) / span  # 0 at start, 1 at full
+        return 1.0 - 0.75 * frac  # 1.0 → 0.25
+    elif dd > config.DD_HALT:
+        # Linear reduction from 0.25 at DD_REDUCE_FULL to 0.0 at DD_HALT
+        span = config.DD_HALT - config.DD_REDUCE_FULL
+        frac = (dd - config.DD_REDUCE_FULL) / span
+        return 0.25 * (1.0 - frac)  # 0.25 → 0.0
+    else:
+        return 0.0  # halted
 
 
 def precompute_candidates(symbol, ds, prob, base_rates, test_start,
@@ -59,8 +108,9 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
     """
     n = len(ds)
     candidates = []
-    liq_mult = LIQUIDITY_PENALTY.get(symbol, 1.0)
-    slippage_series = config.SLIPPAGE_ALPHA * (ds["atr14"] / ds["close"]) * liq_mult
+    slippage_series = config.SLIPPAGE_ALPHA * (ds["atr14"] / ds["close"])
+    vol_regime_arr = ds["vol_regime_pct"].values if "vol_regime_pct" in ds.columns else np.full(n, 0.5)
+    vol_regime_arr = np.where(np.isnan(vol_regime_arr), 0.5, vol_regime_arr)
 
     # --- Regime classification setup ---
     # Use BTC close prices to compute running peak and drawdown
@@ -81,7 +131,7 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
         regime_dd = None
     has_funding = "funding_rate" in ds.columns
     funding_arr = ds["funding_rate"].values if has_funding else None
-    bar_minutes = 15
+    bar_minutes = config.BAR_MINUTES
 
     for i in range(test_start, n - (1 + config.H)):
         p = float(prob[i])
@@ -161,7 +211,9 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
 
             if bars_held >= config.TIME_LIMIT_EARLY:
                 float_r = (c_close / entry_price - 1.0) if direction == 1 else (entry_price - c_close) / entry_price
-                if float_r < config.STALE_THRESHOLD:
+                vol_pct = vol_regime_arr[curr_idx] if curr_idx < n else 0.5
+                adj_stale = config.STALE_THRESHOLD * (1.0 + config.STALE_VOL_SENSITIVITY * (vol_pct - 0.5))
+                if float_r < adj_stale:
                     exit_price = c_close
                     exit_i = curr_idx; exit_reason = "STALE"; break
 
@@ -176,8 +228,8 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
                 exit_reason = "FORCE"
 
         # Net return (same calculation as backtest.py)
-        s_eff = float(slippage_series.iloc[exit_i]) if exit_reason != "TP" else 0.0
-        cost_exit = config.FEE_MAKER if exit_reason == "TP" else config.FEE_EXIT
+        s_eff = 0.0 if exit_reason == "SL" else float(slippage_series.iloc[exit_i])  # SL uses gap-through fill only
+        cost_exit = config.FEE_EXIT  # all exits use taker fee (live uses market orders)
         gross_r = (exit_price / entry_price - 1.0) if direction == 1 else (entry_price - exit_price) / entry_price
         net_r = gross_r - (config.FEE_ENTRY + cost_exit + s_eff)
 
@@ -187,6 +239,8 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
             hold_minutes = bars_held_actual * bar_minutes
             n_settlements = hold_minutes / 480.0
             avg_funding = float(np.nanmean(funding_arr[entry_i:exit_i + 1]))
+            if np.isnan(avg_funding):
+                avg_funding = 0.0
             if direction == 1:
                 net_r -= n_settlements * avg_funding
             else:
@@ -256,16 +310,22 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
     active = []  # {symbol, exit_time, bet_amt, net_r, mae, ...}
     completed = []
     cooldown_until = {}  # symbol -> earliest next entry time
-    circuit_breaker_until = None
-    bar_minutes = 15
+    bar_minutes = config.BAR_MINUTES
 
     # Mark-to-market drawdown tracking
-    mtm_worst = 0.0  # worst mark-to-market drawdown ratio
+    mtm_worst = 0.0
+
+    # Risk management state
+    recent_trade_returns = deque(maxlen=config.KELLY_LOOKBACK)  # for Kelly sizing
+    daily_portfolio_returns = deque(maxlen=config.VOL_LOOKBACK_DAYS)  # for vol targeting
+    last_equity_date = None  # track daily returns
+    prev_day_equity = initial_equity
 
     for cand in all_candidates:
         ts = cand["signal_time"]
+        current_day = pd.Timestamp(ts).normalize()
 
-        # Close positions that have exited by now
+        # Close positions that have exited by now (BEFORE daily return tracking)
         still_active = []
         for pos in active:
             if ts >= pos["exit_time"]:
@@ -287,14 +347,22 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
                 cooldown_until[pos["symbol"]] = pos["exit_time"] + pd.Timedelta(
                     minutes=config.COOLDOWN_BARS * bar_minutes
                 )
+                # Track trade return for Kelly sizing (strictly causal — only after exit)
+                recent_trade_returns.append(pos["net_r"])
             else:
                 still_active.append(pos)
         active = still_active
 
+        # --- Track daily portfolio returns for vol targeting ---
+        # Record single daily return for the gap (not one per day with artificial zeros)
+        if last_equity_date is not None and current_day > last_equity_date:
+            if prev_day_equity > 0:
+                day_ret = (equity - prev_day_equity) / prev_day_equity
+                daily_portfolio_returns.append(day_ret)
+            prev_day_equity = equity
+        last_equity_date = current_day
+
         # --- Mark-to-market DD estimate ---
-        # Approximate: at each signal time, compute worst-case unrealised PnL
-        # across all active positions using their MAE (worst intraday drawdown).
-        # This captures correlated multi-position drawdowns.
         if active:
             unrealised_worst = sum(pos["bet_amt"] * pos["mae"] for pos in active)
             mtm_equity = equity + unrealised_worst
@@ -302,16 +370,10 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
                 mtm_dd = (mtm_equity - peak_equity) / peak_equity
                 mtm_worst = min(mtm_worst, mtm_dd)
 
-        # Circuit breaker check
-        if peak_equity > 0:
-            dd = (equity - peak_equity) / peak_equity
-            if dd < -DD_CIRCUIT_BREAKER:
-                circuit_breaker_until = ts + pd.Timedelta(
-                    minutes=DD_COOLDOWN_BARS * bar_minutes
-                )
-        if circuit_breaker_until and ts < circuit_breaker_until:
-            continue
-        circuit_breaker_until = None
+        # --- Gradual drawdown scaling (replaces binary circuit breaker) ---
+        dd_scale = compute_dd_scale(equity, peak_equity)
+        if dd_scale <= 0:
+            continue  # halted
 
         # --- Constraints ---
         symbol = cand["symbol"]
@@ -327,8 +389,11 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
         if bucket_count >= MAX_PER_BUCKET:
             continue
 
-        # Position sizing
-        if sizing == "compounding":
+        # --- Position sizing ---
+        if sizing == "kelly":
+            kelly_frac = compute_kelly_fraction(list(recent_trade_returns))
+            bet_amt = equity * kelly_frac
+        elif sizing == "compounding":
             raw_frac = EQUITY_PER_TRADE * cand["edge"] * config.POSITION_SIZE_SCALE
             frac = max(0.01, min(raw_frac, MAX_EQUITY_PER_TRADE))
             bet_amt = equity * frac
@@ -339,7 +404,11 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
                                  config.MAX_POSITION_SCALE))
             bet_amt = min(config.BASE_BET * scale, equity)
 
-        if bet_amt < 5.0:
+        # Apply vol targeting and drawdown scaling
+        vol_scale = compute_vol_scale(daily_portfolio_returns)
+        bet_amt *= vol_scale * dd_scale
+
+        if bet_amt < 10.0:
             continue
 
         active.append({
@@ -448,7 +517,9 @@ def _print_result_block(result, label, sizing_desc):
     print(f"{'='*60}")
     print(f"  Max concurrent: {MAX_CONCURRENT}")
     print(f"  Position sizing: {sizing_desc}")
-    print(f"  Circuit breaker: {DD_CIRCUIT_BREAKER*100:.0f}% drawdown")
+    print(f"  DD scaling: reduce from {config.DD_REDUCE_START*100:.0f}%, "
+          f"halt at {config.DD_HALT*100:.0f}%")
+    print(f"  Vol target: {config.TARGET_VOL*100:.0f}% annualized")
     print(f"  Bucket limit: {MAX_PER_BUCKET} per bucket")
     print(f"\n  Trades:        {result['n_trades']}")
     print(f"  Net Return:    {result['net_return']*100:+.1f}%")
@@ -511,13 +582,15 @@ def main():
     all_candidates.sort(key=lambda x: x["signal_time"])
     print(f"\nTotal candidates: {len(all_candidates)}")
 
-    # --- Run backtest with 3 sizing modes ---
+    # --- Run backtest with 4 sizing modes ---
     result_fixed = run_portfolio_backtest(all_candidates, initial_equity=1000.0,
                                          sizing="fixed")
     result_compound = run_portfolio_backtest(all_candidates, initial_equity=1000.0,
                                             sizing="compounding")
     result_frac = run_portfolio_backtest(all_candidates, initial_equity=1000.0,
                                         sizing="fractional")
+    result_kelly = run_portfolio_backtest(all_candidates, initial_equity=1000.0,
+                                         sizing="kelly")
 
     # Use fractional as the primary result for breakdowns (most honest)
     result = result_frac
@@ -525,39 +598,43 @@ def main():
     # ---- Side-by-side summary ----
     _print_result_block(
         result_fixed, "FIXED-BET",
-        f"BASE_BET=${config.BASE_BET:.0f} * edge-scale, cap at equity",
+        f"BASE_BET=${config.BASE_BET:.0f} * edge-scale + vol_target + DD_scale",
     )
     _print_result_block(
         result_compound, "COMPOUNDING",
         f"{EQUITY_PER_TRADE*100:.0f}% of equity "
-        f"(edge-scaled, cap {MAX_EQUITY_PER_TRADE*100:.0f}%)",
+        f"(edge-scaled, cap {MAX_EQUITY_PER_TRADE*100:.0f}%) + vol_target + DD_scale",
     )
     _print_result_block(
-        result_frac, "FRACTIONAL (most honest)",
-        f"{FRAC_PER_TRADE*100:.0f}% of equity per trade (flat, no edge scaling)",
+        result_frac, "FRACTIONAL",
+        f"{FRAC_PER_TRADE*100:.0f}% of equity per trade (flat) + vol_target + DD_scale",
+    )
+    _print_result_block(
+        result_kelly, "HALF-KELLY",
+        f"Half-Kelly from last {config.KELLY_LOOKBACK} trades + vol_target + DD_scale",
     )
 
     print(f"\n{'='*60}")
     print(f"  SIDE-BY-SIDE COMPARISON")
     print(f"{'='*60}")
-    print(f"  {'Metric':<16} {'Fixed-Bet':>12} {'Compound':>12} {'Fractional':>12}")
-    print(f"  {'-'*54}")
+    print(f"  {'Metric':<16} {'Fixed':>11} {'Compound':>11} {'Frac':>11} {'Kelly':>11}")
+    print(f"  {'-'*60}")
     for key in ["n_trades", "net_return", "final_equity", "pf",
                 "win_rate", "sharpe", "max_dd", "mtm_dd"]:
         vals = []
-        for r in [result_fixed, result_compound, result_frac]:
+        for r in [result_fixed, result_compound, result_frac, result_kelly]:
             v = r.get(key, 0.0)
             if key in ("net_return", "max_dd", "mtm_dd"):
-                vals.append(f"{v*100:>+11.1f}%")
+                vals.append(f"{v*100:>+10.1f}%")
             elif key == "win_rate":
-                vals.append(f"{v:>11.0%}")
+                vals.append(f"{v:>10.0%}")
             elif key == "n_trades":
-                vals.append(f"{v:>12d}")
+                vals.append(f"{v:>11d}")
             elif key == "final_equity":
-                vals.append(f"${v:>10.0f}")
+                vals.append(f"${v:>9.0f}")
             else:
-                vals.append(f"{v:>12.2f}")
-        print(f"  {key:<16} {vals[0]} {vals[1]} {vals[2]}")
+                vals.append(f"{v:>11.2f}")
+        print(f"  {key:<16} {vals[0]} {vals[1]} {vals[2]} {vals[3]}")
 
     # --- Stress test: worst case if all MAX_CONCURRENT positions hit SL ---
     print(f"\n{'='*60}")

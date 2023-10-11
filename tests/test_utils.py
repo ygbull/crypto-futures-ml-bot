@@ -41,3 +41,14 @@ def test_now_str_format():
     # Should match YYYY-MM-DD HH:MM:SS
     assert len(s) == 19
     assert s[4] == "-" and s[7] == "-" and s[10] == " "
+
+
+# ── H5: Atomic cache writes ──
+
+def test_save_cache_uses_atomic_write():
+    """_save_cache must use tmp+rename pattern, not direct write."""
+    import inspect
+    from data import _save_cache
+    source = inspect.getsource(_save_cache)
+    assert "os.replace" in source or "os.rename" in source, \
+        "_save_cache must use atomic write (tmp + os.replace)"

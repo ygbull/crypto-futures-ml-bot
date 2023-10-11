@@ -1,0 +1,11 @@
+OK BTC/USDT: 139152 -> 139103 rows, base_rate=0.4479
+OK SOL/USDT: 139149 -> 139100 rows, base_rate=0.4485
+OK BNB/USDT: 139149 -> 139100 rows, base_rate=0.4410
+OK DOGE/USDT: 139149 -> 139100 rows, base_rate=0.4383
+OK XRP/USDT: 139149 -> 139100 rows, base_rate=0.4424
+OK ADA/USDT: 139149 -> 139100 rows, base_rate=0.4440
+OK AVAX/USDT: 139149 -> 139100 rows, base_rate=0.4554
+OK LINK/USDT: 139149 -> 139100 rows, base_rate=0.4452
+OK LTC/USDT: 139149 -> 139100 rows, base_rate=0.4276
+
+Regenerated labels for 9 symbols

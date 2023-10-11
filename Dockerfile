@@ -12,7 +12,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy only runtime files
-COPY config.py data.py features.py labels.py live_bot.py utils.py log_setup.py ./
+COPY config.py data.py ensemble.py features.py labels.py live_bot.py monitoring.py utils.py log_setup.py ./
 
 # Logs and cache created at runtime via volumes
 RUN mkdir -p /app/logs /app/cache

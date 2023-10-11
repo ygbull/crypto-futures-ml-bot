@@ -6,6 +6,9 @@ docker-compose.override.yml
 # Models
 /models/
 
+# CatBoost training artifacts (auto-generated, not useful to track)
+catboost_info/
+
 # Data cache
 /cache/
 
@@ -16,9 +19,39 @@ docker-compose.override.yml
 __pycache__/
 *.pyc
 *.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Test / lint cache
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Logs (keep directory, ignore contents)
+/logs/*.log
+/logs/*.log.*
+/logs/bot_state.json
+/logs/*.jsonl
+*.log
+
+# Numba cache
+__pycache__/
 
 # IDE
 .idea/
+.vscode/
+*.swp
+*.swo
 
 # macOS
 .DS_Store
+._*
+
+# Conda / venv
+.conda/
+*.conda
+conda-meta/

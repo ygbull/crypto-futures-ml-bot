@@ -29,13 +29,13 @@ def diagnose_sl_tp_mismatch(ds, prob, base_rates):
     # Backtest with training parameters (what the model was actually trained on)
     res_train = backtest_bidirectional_quant(
         ds, prob, base_rates, config.H,
-        config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
+        config.FEE_ENTRY, config.FEE_EXIT,
         config.SLIPPAGE_ALPHA, sl_mult=2.0, tp_mult=3.0, cooldown_bars=config.COOLDOWN_BARS,
     )
     # Backtest with trading parameters (what we currently report)
     res_trade = backtest_bidirectional_quant(
         ds, prob, base_rates, config.H,
-        config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
+        config.FEE_ENTRY, config.FEE_EXIT,
         config.SLIPPAGE_ALPHA, sl_mult=2.5, tp_mult=3.0, cooldown_bars=config.COOLDOWN_BARS,
     )
 
@@ -54,8 +54,8 @@ def diagnose_sharpe_calculation(ds, prob, base_rates):
 
     res = backtest_bidirectional_quant(
         ds, prob, base_rates, config.H,
-        config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
-        config.SLIPPAGE_ALPHA, config.TRADE_SL_MULT, config.TRADE_TP_MULT, config.COOLDOWN_BARS,
+        config.FEE_ENTRY, config.FEE_EXIT,
+        config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT, config.COOLDOWN_BARS,
     )
 
     n_trades = res["n_trades"]
@@ -111,7 +111,7 @@ def diagnose_slippage_model(ds):
     print(f"  Slippage range: [{slippage.min()*100:.3f}%, {slippage.max()*100:.3f}%]")
     print(f"  Slippage median: {slippage.median()*100:.3f}%")
     print(f"  Applied to: SL, TIME, STALE exits (NOT TP exits)")
-    print(f"  TP exits: 0 slippage + maker fee ({config.FEE_MAKER*100:.2f}%)")
+    print(f"  TP exits: 0 slippage + taker fee ({config.FEE_EXIT*100:.2f}%)")
     print(f"  Note: Real SL fills can gap through in volatile markets")
 
 
@@ -124,8 +124,8 @@ def diagnose_no_funding_cost(ds, prob, base_rates):
 
     res = backtest_bidirectional_quant(
         ds, prob, base_rates, config.H,
-        config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
-        config.SLIPPAGE_ALPHA, config.TRADE_SL_MULT, config.TRADE_TP_MULT, config.COOLDOWN_BARS,
+        config.FEE_ENTRY, config.FEE_EXIT,
+        config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT, config.COOLDOWN_BARS,
     )
 
     exits = res.get("exit_reasons", {})
@@ -166,18 +166,18 @@ def diagnose_with_realistic_slippage(ds, prob, base_rates):
 
     res_normal = backtest_bidirectional_quant(
         ds, prob, base_rates, config.H,
-        config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
-        config.SLIPPAGE_ALPHA, config.TRADE_SL_MULT, config.TRADE_TP_MULT, config.COOLDOWN_BARS,
+        config.FEE_ENTRY, config.FEE_EXIT,
+        config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT, config.COOLDOWN_BARS,
     )
     res_2x = backtest_bidirectional_quant(
         ds, prob, base_rates, config.H,
-        config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
-        config.SLIPPAGE_ALPHA * 2, config.TRADE_SL_MULT, config.TRADE_TP_MULT, config.COOLDOWN_BARS,
+        config.FEE_ENTRY, config.FEE_EXIT,
+        config.SLIPPAGE_ALPHA * 2, config.SL_MULT, config.TP_MULT, config.COOLDOWN_BARS,
     )
     res_3x = backtest_bidirectional_quant(
         ds, prob, base_rates, config.H,
-        config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
-        config.SLIPPAGE_ALPHA * 3, config.TRADE_SL_MULT, config.TRADE_TP_MULT, config.COOLDOWN_BARS,
+        config.FEE_ENTRY, config.FEE_EXIT,
+        config.SLIPPAGE_ALPHA * 3, config.SL_MULT, config.TP_MULT, config.COOLDOWN_BARS,
     )
 
     print(f"  1x slippage: Net:{res_normal['net_return']*100:+.1f}% PF:{res_normal['pf']:.2f}")
@@ -239,8 +239,8 @@ def diagnose_yearly_breakdown(ds, prob, base_rates):
             entry_price = float(ds.loc[entry_i, "open"])
             entry_atr = float(ds.loc[i, "atr14"])
 
-            sl_mult = config.TRADE_SL_MULT
-            tp_mult = config.TRADE_TP_MULT
+            sl_mult = config.SL_MULT
+            tp_mult = config.TP_MULT
 
             if direction == 1:
                 sl_price = entry_price - (entry_atr * sl_mult)
@@ -284,7 +284,7 @@ def diagnose_yearly_breakdown(ds, prob, base_rates):
                     exit_price, exit_reason = float(ds.iloc[-1]["close"]), "FORCE"
 
             s_eff = float(slippage_series.iloc[exit_i]) if (exit_i < n and exit_reason != "TP") else 0.0
-            cost_exit = config.FEE_MAKER if exit_reason == "TP" else config.FEE_EXIT
+            cost_exit = config.FEE_EXIT  # all exits use taker fee (live uses market orders)
 
             gross_r = (exit_price / entry_price - 1.0) if direction == 1 else (entry_price - exit_price) / entry_price
             net_r = gross_r - (config.FEE_ENTRY + cost_exit + s_eff)
@@ -349,7 +349,7 @@ async def main():
         df, btc_df=btc_df, funding_df=funding, oi_df=oi, cross_dfs=cross, htf_dfs=htf_dfs,
     )
     ds = add_trend_aligned_labels(
-        df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT, config.FEE_MAKER,
+        df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT,
         config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT,
     )
 
@@ -358,7 +358,7 @@ async def main():
     saved_feature_cols = saved.get("feature_cols", feature_cols)
     models_list = saved["models_list"]
 
-    prob, base_rates = build_rolling_predictions(ds, models_list, saved_feature_cols)
+    prob, base_rates = build_rolling_predictions(ds, models_list, saved_feature_cols, embargo=config.H)
 
     # Slice to test period
     first_cutoff = min(m["cutoff_idx"] for m in models_list)
