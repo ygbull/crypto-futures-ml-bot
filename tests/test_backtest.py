@@ -230,3 +230,140 @@ def test_backtest_equity_depletion_no_negative_bets():
         "Bug 7: backtest.py must have 'if bet_amt < 10.0: continue' guard after "
         "bet_amt assignment (matches backtest_portfolio.py line 423)"
     )
+
+
+def test_backtest_uses_numpy_arrays_not_iloc():
+    """Verify backtest_bidirectional_quant pre-extracts arrays (performance invariant)."""
+    import inspect
+    from backtest import backtest_bidirectional_quant
+    source = inspect.getsource(backtest_bidirectional_quant)
+    assert "close_arr" in source, "Should pre-extract close_arr"
+    assert "high_arr" in source, "Should pre-extract high_arr"
+    assert "low_arr" in source, "Should pre-extract low_arr"
+
+
+def test_backtest_frozen_reference():
+    """
+    Frozen-output regression test: run backtest on deterministic data and
+    compare against hardcoded expected values. This catches any optimization
+    that changes trade outcomes, even if the optimized code is internally
+    consistent (unlike running the same function twice).
+
+    If this test fails after a code change, the change altered results.
+    To update the reference after an INTENTIONAL change: run once, capture
+    the printed values, and update the assertions below.
+    """
+    ds = _make_test_ds(n=3000)
+    n = len(ds)
+    prob = np.full(n, 0.65)
+    base_rates = np.full(n, 0.40)
+
+    args = dict(
+        H=config.H, fee_entry=config.FEE_ENTRY, fee_exit=config.FEE_EXIT,
+        slippage_alpha=config.SLIPPAGE_ALPHA,
+        sl_mult=config.SL_MULT, tp_mult=config.TP_MULT,
+        cooldown_bars=config.COOLDOWN_BARS,
+    )
+    res = backtest_bidirectional_quant(ds, prob, base_rates, **args)
+
+    # Print for initial capture (run once, then hardcode below)
+    print(f"n_trades={res['n_trades']}, final_equity={res['final_equity']:.4f}, "
+          f"sharpe={res['sharpe']:.4f}, exit_reasons={res['exit_reasons']}")
+
+    assert res["n_trades"] > 0, "Must produce trades with p=0.65, br=0.40"
+
+    # ---- FROZEN REFERENCE VALUES ----
+    assert res["n_trades"] == 48
+    assert abs(res["final_equity"] - 1021.6296) < 0.01
+    assert abs(res["sharpe"] - 3.0801) < 0.01
+    assert res["exit_reasons"] == {'STALE': 19, 'TIME': 27, 'TP': 1, 'SL': 1}
+
+
+def test_signal_prefilter_matches_bar_by_bar():
+    """
+    Verify that the vectorized numpy pre-filter (same logic as
+    backtest_portfolio.py:149-156) identifies the exact same signal bars
+    as the bar-by-bar checks in backtest_bidirectional_quant lines 131-146.
+
+    This test validates the optimization BEFORE it's applied, ensuring
+    the vectorized logic is equivalent.
+    """
+    ds = _make_test_ds(n=3000)
+    n = len(ds)
+    rng = np.random.RandomState(42)
+    prob = rng.uniform(0.30, 0.70, n)
+    base_rates = np.full(n, 0.40)
+    H = config.H
+
+    adx_arr = ds["adx14"].values
+
+    # --- Bar-by-bar (current backtest.py logic, lines 131-146) ---
+    original_signals = []
+    for i in range(n - (1 + H)):
+        p = float(prob[i])
+        br = float(base_rates[i])
+        no_trade_lo = br - 0.02
+        no_trade_hi = br + 0.01
+        if no_trade_lo < p < no_trade_hi:
+            continue
+        if float(adx_arr[i]) < config.MIN_ADX:
+            continue
+        tau_in = br + config.TAU_EDGE
+        if p >= tau_in:
+            original_signals.append(i)
+
+    # --- Vectorized pre-filter (from backtest_portfolio.py:149-156) ---
+    _limit = n - (1 + H)
+    _p = prob[:_limit]
+    _br = base_rates[:_limit]
+    _valid = ~((_br - 0.02 < _p) & (_p < _br + 0.01))
+    _valid &= ~(adx_arr[:_limit] < config.MIN_ADX)
+    _valid &= (_p >= _br + config.TAU_EDGE)
+    vectorized_signals = list(np.where(_valid)[0])
+
+    assert original_signals == vectorized_signals, (
+        f"Mismatch: {len(original_signals)} bar-by-bar vs "
+        f"{len(vectorized_signals)} vectorized signals"
+    )
+    assert len(original_signals) > 10, "Sanity: should find signals with random probs in [0.3,0.7]"
+
+
+def test_signal_prefilter_nan_adx_passes_through():
+    """
+    NaN ADX bars must NOT be filtered out by the vectorized pre-filter,
+    matching the bar-by-bar behavior where float(NaN) < 18.0 returns False.
+    """
+    ds = _make_test_ds(n=500)
+    n = len(ds)
+    # Inject NaN ADX at bars that would otherwise be valid signals
+    ds.loc[100, "adx14"] = np.nan
+    adx_arr = ds["adx14"].values
+    H = config.H
+
+    prob = np.full(n, 0.60)
+    base_rates = np.full(n, 0.40)
+
+    _limit = n - (1 + H)
+    _valid = ~((base_rates[:_limit] - 0.02 < prob[:_limit]) & (prob[:_limit] < base_rates[:_limit] + 0.01))
+    _valid &= ~(adx_arr[:_limit] < config.MIN_ADX)
+    _valid &= (prob[:_limit] >= base_rates[:_limit] + config.TAU_EDGE)
+
+    signals = np.where(_valid)[0]
+    # Bar 100 has NaN ADX. ~(NaN < 18) = ~False = True. It should pass through.
+    assert 100 in signals, "NaN ADX bar must pass through the pre-filter"
+
+
+def test_backtest_uses_vectorized_signal_prefilter():
+    """Performance invariant: backtest must use numpy signal pre-filter."""
+    import inspect
+    source = inspect.getsource(backtest_bidirectional_quant)
+    assert "signal_indices" in source, "Must use vectorized signal pre-filter set"
+
+
+def test_backtest_uses_cooldown_jump():
+    """Performance invariant: cooldown must jump, not decrement bar-by-bar."""
+    import inspect
+    source = inspect.getsource(backtest_bidirectional_quant)
+    assert "i += cooldown" in source, "Must jump over cooldown bars"
+    # Old pattern should be gone
+    assert "cooldown -= 1" not in source, "Bar-by-bar cooldown decrement must be removed"

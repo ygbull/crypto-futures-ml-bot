@@ -290,7 +290,16 @@ def load_models() -> dict:
 
 
 # ── Data fetching ───────────────────────────────────────
-async def fetch_symbol_data(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame, macro_df: pd.DataFrame = None):
+async def _live_safe_fetch(coro, label, fallback=None, timeout=30):
+    """Fetch with timeout and fallback. Matches prepare.py:_safe_fetch pattern."""
+    try:
+        return await asyncio.wait_for(coro, timeout=timeout)
+    except (asyncio.TimeoutError, Exception) as e:
+        logger.warning("%s: %s, using fallback", label, e)
+        return fallback if fallback is not None else pd.DataFrame()
+
+
+async def fetch_symbol_data(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame, macro_df: pd.DataFrame = None, btc_enriched: pd.DataFrame = None):
     """Fetch all data needed for feature computation (same as training)."""
     df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.LIVE_OHLCV_LIMIT)
     if df.empty or len(df) < config.LIVE_OHLCV_LIMIT // 2:
@@ -303,29 +312,37 @@ async def fetch_symbol_data(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFr
         logger.warning("%s: OHLCV data is %.0f min stale, skipping", symbol, staleness_s / 60)
         return None
 
-    funding = await exec_.fetch_funding_rates(symbol, limit=200)
-    oi = await exec_.fetch_open_interest(symbol, timeframe="1h", limit=200)
-
-    try:
-        cross = await exec_.fetch_cross_exchange_ohlcv(
+    # Concurrent data fetches with per-fetch timeout/fallback
+    funding, oi, cross, taker_vol, ls_ratio, dvol, liq = await asyncio.gather(
+        _live_safe_fetch(exec_.fetch_funding_rates(symbol, limit=200), f"{symbol} funding"),
+        _live_safe_fetch(exec_.fetch_open_interest(symbol, timeframe="1h", limit=200), f"{symbol} OI"),
+        _live_safe_fetch(exec_.fetch_cross_exchange_ohlcv(
             symbol, config.TIMEFRAME, limit=config.LIVE_OHLCV_LIMIT,
             exchanges=config.CROSS_EXCHANGES
+        ), f"{symbol} cross", fallback={}),
+        _live_safe_fetch(exec_.fetch_taker_volume(
+            symbol, config.TIMEFRAME, limit=config.LIVE_OHLCV_LIMIT
+        ), f"{symbol} taker_vol"),
+        _live_safe_fetch(exec_.fetch_long_short_ratio(symbol, limit=200), f"{symbol} ls_ratio"),
+        _live_safe_fetch(exec_.fetch_dvol(currency=symbol.split("/")[0], limit=500), f"{symbol} dvol"),
+        _live_safe_fetch(exec_.fetch_liquidation_bars(symbol), f"{symbol} liq"),
+    )
+
+    htf_results = await asyncio.gather(*[
+        _live_safe_fetch(
+            exec_.fetch_ohlcv_full(symbol, tf, limit=config.LIVE_OHLCV_LIMIT),
+            f"{symbol} HTF {tf}"
         )
-    except Exception:
-        cross = {}
-
-    taker_vol = await exec_.fetch_taker_volume(symbol, config.TIMEFRAME, limit=config.LIVE_OHLCV_LIMIT)
-    ls_ratio = await exec_.fetch_long_short_ratio(symbol, limit=200)
-    dvol = await exec_.fetch_dvol(currency=symbol.split("/")[0], limit=500)
-    liq = await exec_.fetch_liquidation_bars(symbol)
-
-    htf_dfs = {}
-    for tf in config.HTF_TIMEFRAMES:
-        htf_dfs[tf] = await exec_.fetch_ohlcv_full(symbol, tf, limit=config.LIVE_OHLCV_LIMIT)
+        for tf in config.HTF_TIMEFRAMES
+    ])
+    # Filter out empty HTF results so features.py takes the else branch for missing TFs
+    htf_dfs = {tf: df_htf for tf, df_htf in zip(config.HTF_TIMEFRAMES, htf_results)
+               if df_htf is not None and not df_htf.empty}
 
     btc_input = btc_df if symbol != "BTC/USDT" else None
+    btc_enr_input = btc_enriched if symbol != "BTC/USDT" else None
     df_feat, feature_cols = add_features(
-        df, btc_df=btc_input,
+        df, btc_df=btc_input, btc_enriched=btc_enr_input,
         funding_df=funding, oi_df=oi, cross_dfs=cross,
         taker_vol_df=taker_vol, ls_ratio_df=ls_ratio, htf_dfs=htf_dfs,
         dvol_df=dvol, macro_df=macro_df, liq_df=liq,
@@ -980,15 +997,28 @@ async def main():
             )
             macro_df = await exec_.fetch_macro_data(lookback_days=365)
 
+            # Pre-compute BTC features once (avoid recomputing for each altcoin)
+            btc_enriched = None
+            if btc_df is not None and not btc_df.empty:
+                from features import _safe_logret, M
+                _btc = btc_df[["timestamp", "close", "volume"]].copy().sort_values("timestamp")
+                _btc = _btc.rename(columns={"close": "btc_close", "volume": "btc_volume"})
+                _btc["btc_r1"] = _safe_logret(_btc["btc_close"])
+                _btc["btc_r12"] = np.log(_btc["btc_close"] / _btc["btc_close"].shift(12 * M))
+                _btc["btc_vol_96"] = _btc["btc_r1"].rolling(96 * M).std(ddof=0)
+                btc_enriched = _btc
+
             for symbol in config.SYMBOLS:
                 if shutdown_event.is_set():
                     break
                 try:
                     await process_symbol(symbol, exec_, state, model_data, btc_df, macro_df,
-                                        exit_lock=exit_lock)
+                                        exit_lock=exit_lock, btc_enriched=btc_enriched)
                 except Exception as e:
                     logger.error("%s: %s", symbol, e)
-                await asyncio.sleep(0.3)
+
+            # Single gc.collect after all symbols (deferred from per-symbol)
+            gc.collect()
 
             # Periodic monitoring check (every ~24 cycles = ~24 minutes)
             if cycle % 24 == 0:
@@ -1069,7 +1099,7 @@ async def main():
 
 async def process_symbol(symbol: str, exec_: AsyncExecutor, state: dict,
                          model_data: dict, btc_df: pd.DataFrame, macro_df: pd.DataFrame = None,
-                         exit_lock: asyncio.Lock = None):
+                         exit_lock: asyncio.Lock = None, btc_enriched: pd.DataFrame = None):
     """Process one symbol: check exits, then check for new entry."""
     md = model_data.get(symbol)
     if md is None:
@@ -1268,7 +1298,7 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: dict,
             logger.warning("%s: model is %d days old -- consider retraining", symbol, age_days)
 
     # ── Fetch full data for signal generation ──
-    data = await fetch_symbol_data(symbol, exec_, btc_df, macro_df)
+    data = await fetch_symbol_data(symbol, exec_, btc_df, macro_df, btc_enriched=btc_enriched)
     if data is None:
         return
     df_feat, all_feature_cols = data
@@ -1282,13 +1312,11 @@ async def process_symbol(symbol: str, exec_: AsyncExecutor, state: dict,
     if missing:
         logger.warning("%s: %d missing features, skipping", symbol, len(missing))
         del df_feat
-        gc.collect()
         return
 
     X_last = df_feat.iloc[[-1]][feature_cols].astype(float)
     # Free large DataFrame — only last row and X_last needed from here
     del df_feat
-    gc.collect()
 
     # Feature drift check
     from monitoring import check_feature_drift

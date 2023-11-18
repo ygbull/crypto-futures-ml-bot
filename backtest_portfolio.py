@@ -13,6 +13,7 @@ from joblib import load
 
 import config
 from backtest import build_rolling_predictions
+from trade_sim import simulate_trade, REASON_MAP
 from utils import symbol_to_filename
 
 # --- Portfolio config ---
@@ -133,35 +134,46 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
     funding_arr = ds["funding_rate"].values if has_funding else None
     bar_minutes = config.BAR_MINUTES
 
-    for i in range(test_start, n - (1 + config.H)):
+    # Pre-extract numpy arrays for fast inner-loop access
+    close_arr = ds["close"].values
+    open_arr = ds["open"].values
+    high_arr = ds["high"].values
+    low_arr = ds["low"].values
+    adx_arr = ds["adx14"].values
+    ema_arr = ds["ema200"].values
+    atr_arr = ds["atr14"].values
+    slippage_arr = slippage_series.values
+    ts_arr = ds["timestamp"].values
+    date_arr = ts_arr.astype("datetime64[D]")
+
+    # Vectorized signal pre-filter
+    _range = slice(test_start, n - (1 + config.H))
+    _p = prob[_range]
+    _br = base_rates[_range]
+    _valid = ~((_br - 0.02 < _p) & (_p < _br + 0.01))
+    _valid &= ~(adx_arr[_range] < config.MIN_ADX)   # use ~(< threshold) not (>= threshold) to preserve NaN semantics
+    _valid &= (_p >= _br + config.TAU_EDGE)
+    _signal_indices = np.where(_valid)[0] + test_start
+
+    for i in _signal_indices:
         p = float(prob[i])
         br = float(base_rates[i])
 
-        # Signal filters (same as backtest_bidirectional_quant)
-        no_trade_lo = br - 0.02
-        no_trade_hi = br + 0.01
-        if no_trade_lo < p < no_trade_hi:
-            continue
-        if float(ds.iloc[i]["adx14"]) < config.MIN_ADX:
-            continue
-        if p < br + config.TAU_EDGE:
-            continue
+        edge = (p - br) / (1.0 - br)
 
         # Direction
-        curr_close = float(ds.iloc[i]["close"])
-        curr_ema = float(ds.iloc[i]["ema200"])
+        curr_close = float(close_arr[i])
+        curr_ema = float(ema_arr[i])
         direction = 1
         if config.ENABLE_SHORTS and config.USE_EMA_FILTER:
             if not np.isnan(curr_ema) and curr_close < curr_ema:
                 direction = -1
 
-        edge = (p - br) / (1.0 - br)
-
         # Entry at next bar's open
         entry_i = i + 1
-        entry_raw = float(ds.iloc[entry_i]["open"])
-        entry_atr = float(ds.iloc[i]["atr14"])
-        entry_slip = float(slippage_series.iloc[entry_i])
+        entry_raw = float(open_arr[entry_i])
+        entry_atr = float(atr_arr[i])
+        entry_slip = float(slippage_arr[entry_i])
 
         if direction == 1:
             entry_price = entry_raw * (1.0 + entry_slip)
@@ -172,63 +184,30 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
             sl_price = entry_price + (entry_atr * config.SL_MULT)
             tp_price = entry_price - (entry_atr * config.TP_MULT)
 
-        # Simulate trade outcome
-        exit_price = 0.0
-        exit_reason = ""
-        exit_i = -1
-        mae = 0.0  # max adverse excursion (worst unrealised return, negative)
+        # Simulate trade outcome via shared exit logic
+        exit_price_sim, exit_i_sim, reason_code, mae = simulate_trade(
+            high_arr, low_arr, close_arr, vol_regime_arr,
+            entry_i, config.H, n, direction, entry_price,
+            sl_price, tp_price, config.TIME_LIMIT_EARLY,
+            config.STALE_THRESHOLD, config.STALE_VOL_SENSITIVITY,
+        )
 
-        for bars_held in range(config.H):
-            curr_idx = entry_i + bars_held
-            if curr_idx >= n:
-                break
-            c_row = ds.iloc[curr_idx]
-            c_low = float(c_row["low"])
-            c_high = float(c_row["high"])
-            c_close = float(c_row["close"])
-
-            # Track MAE: worst unrealised return at bar low (long) / high (short)
-            if direction == 1:
-                bar_worst = (c_low / entry_price) - 1.0
-            else:
-                bar_worst = (entry_price - c_high) / entry_price
-            mae = min(mae, bar_worst)
-
-            if direction == 1:
-                if c_low <= sl_price:
-                    exit_price = (sl_price + c_low) * 0.5  # gap-through
-                    exit_i = curr_idx; exit_reason = "SL"; break
-                elif c_high >= tp_price:
-                    exit_price = tp_price
-                    exit_i = curr_idx; exit_reason = "TP"; break
-            else:
-                if c_high >= sl_price:
-                    exit_price = (sl_price + c_high) * 0.5
-                    exit_i = curr_idx; exit_reason = "SL"; break
-                elif c_low <= tp_price:
-                    exit_price = tp_price
-                    exit_i = curr_idx; exit_reason = "TP"; break
-
-            if bars_held >= config.TIME_LIMIT_EARLY:
-                float_r = (c_close / entry_price - 1.0) if direction == 1 else (entry_price - c_close) / entry_price
-                vol_pct = vol_regime_arr[curr_idx] if curr_idx < n else 0.5
-                adj_stale = config.STALE_THRESHOLD * (1.0 + config.STALE_VOL_SENSITIVITY * (vol_pct - 0.5))
-                if float_r < adj_stale:
-                    exit_price = c_close
-                    exit_i = curr_idx; exit_reason = "STALE"; break
-
-        if exit_reason == "":
+        if reason_code == 0:  # TIME
             exit_i = entry_i + config.H
             if exit_i < n:
-                exit_price = float(ds.iloc[exit_i]["open"])
+                exit_price = float(open_arr[exit_i])
                 exit_reason = "TIME"
             else:
                 exit_i = n - 1
-                exit_price = float(ds.iloc[-1]["close"])
+                exit_price = float(close_arr[n - 1])
                 exit_reason = "FORCE"
+        else:
+            exit_price = float(exit_price_sim)
+            exit_i = int(exit_i_sim)
+            exit_reason = REASON_MAP[reason_code]
 
         # Net return (same calculation as backtest.py)
-        s_eff = 0.0 if exit_reason == "SL" else float(slippage_series.iloc[exit_i])  # SL uses gap-through fill only
+        s_eff = 0.0 if exit_reason == "SL" else float(slippage_arr[exit_i])  # SL uses gap-through fill only
         cost_exit = config.FEE_EXIT  # all exits use taker fee (live uses market orders)
         gross_r = (exit_price / entry_price - 1.0) if direction == 1 else (entry_price - exit_price) / entry_price
         net_r = gross_r - (config.FEE_ENTRY + cost_exit + s_eff)
@@ -249,7 +228,7 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
         # --- Regime classification ---
         regime = "unknown"
         if regime_prices is not None and regime_timestamps is not None:
-            sig_ts = ds.iloc[i]["timestamp"].to_datetime64()
+            sig_ts = np.datetime64(ts_arr[i])
             # Find closest BTC bar at or before signal time
             btc_idx = np.searchsorted(regime_timestamps, sig_ts, side="right") - 1
             btc_idx = max(0, min(btc_idx, len(regime_dd) - 1))
@@ -269,8 +248,8 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
             bi = entry_i + b
             if bi >= n:
                 break
-            bar_date = pd.Timestamp(ds.iloc[bi]["timestamp"]).normalize()
-            bar_close = float(ds.iloc[bi]["close"])
+            bar_date = pd.Timestamp(date_arr[bi])
+            bar_close = float(close_arr[bi])
             if direction == 1:
                 unreal_gross = (bar_close / entry_price) - 1.0
             else:
@@ -281,8 +260,8 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
 
         candidates.append({
             "symbol": symbol,
-            "signal_time": ds.iloc[i]["timestamp"],
-            "exit_time": ds.iloc[exit_i]["timestamp"],
+            "signal_time": ts_arr[i],
+            "exit_time": ts_arr[exit_i],
             "direction": direction,
             "edge": edge,
             "net_r": net_r,

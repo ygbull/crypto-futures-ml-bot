@@ -43,6 +43,12 @@ def _safe_logret(a: pd.Series) -> pd.Series:
     return np.log(a / a.shift(1).replace(0, np.nan))
 
 
+def _zscore(series, window, min_periods=10):
+    """Z-score normalization using default ddof=1 (sample std). Group B sites only."""
+    r = series.rolling(window, min_periods=min_periods)
+    return ((series - r.mean()) / r.std().replace(0, np.nan)).fillna(0.0)
+
+
 def add_features(
         df: pd.DataFrame,
         btc_df: Optional[pd.DataFrame] = None,
@@ -52,6 +58,7 @@ def add_features(
         taker_vol_df: Optional[pd.DataFrame] = None,
         ls_ratio_df: Optional[pd.DataFrame] = None,
         htf_dfs: Optional[Dict[str, pd.DataFrame]] = None,
+        btc_enriched: Optional[pd.DataFrame] = None,
         dvol_df: Optional[pd.DataFrame] = None,
         macro_df: Optional[pd.DataFrame] = None,
         liq_df: Optional[pd.DataFrame] = None,
@@ -199,10 +206,7 @@ def add_features(
         _BPS = 8 * M  # bars per funding settlement (8 hours)
         d["funding_cumsum_3"] = d["funding_rate"].rolling(3 * _BPS, min_periods=1).sum()
         # Z-score of funding rate
-        fr_mean = d["funding_rate"].rolling(72 * M, min_periods=10).mean()
-        fr_std = d["funding_rate"].rolling(72 * M, min_periods=10).std()
-        d["funding_zscore"] = (d["funding_rate"] - fr_mean) / fr_std.replace(0, np.nan)
-        d["funding_zscore"] = d["funding_zscore"].fillna(0.0)
+        d["funding_zscore"] = _zscore(d["funding_rate"], 72 * M)
 
         # Funding rate momentum (rate of change)
         d["funding_delta_3"] = d["funding_rate"].diff(3 * _BPS).fillna(0.0)
@@ -227,10 +231,7 @@ def add_features(
         d["open_interest"] = d["open_interest"].ffill()
         d["oi_pct_chg"] = d["open_interest"].pct_change(1).fillna(0.0)
         d["oi_pct_chg_24"] = d["open_interest"].pct_change(24 * M).fillna(0.0)
-        oi_mean = d["open_interest"].rolling(96 * M, min_periods=10).mean()
-        oi_std = d["open_interest"].rolling(96 * M, min_periods=10).std()
-        d["oi_zscore"] = (d["open_interest"] - oi_mean) / oi_std.replace(0, np.nan)
-        d["oi_zscore"] = d["oi_zscore"].fillna(0.0)
+        d["oi_zscore"] = _zscore(d["open_interest"], 96 * M)
         # OI-price divergence: price up + OI down = weak rally
         d["oi_price_div"] = np.sign(d["r1"]) * np.sign(d["oi_pct_chg"]) * -1.0
         d["oi_price_div"] = d["oi_price_div"].fillna(0.0)
@@ -252,10 +253,7 @@ def add_features(
         d["total_vol"] = d["total_vol"].fillna(0.0)
         d["taker_buy_ratio"] = (d["taker_buy_vol"] / d["total_vol"].replace(0, np.nan)).fillna(0.5)
         # Z-score of taker buy ratio
-        tbr_mean = d["taker_buy_ratio"].rolling(96 * M, min_periods=10).mean()
-        tbr_std = d["taker_buy_ratio"].rolling(96 * M, min_periods=10).std()
-        d["taker_buy_ratio_z"] = (d["taker_buy_ratio"] - tbr_mean) / tbr_std.replace(0, np.nan)
-        d["taker_buy_ratio_z"] = d["taker_buy_ratio_z"].fillna(0.0)
+        d["taker_buy_ratio_z"] = _zscore(d["taker_buy_ratio"], 96 * M)
 
         feature_cols += ["taker_buy_ratio", "taker_buy_ratio_z"]
     else:
@@ -273,10 +271,7 @@ def add_features(
         d["ls_ratio"] = d["long_short_ratio"].fillna(1.0)
         d["ls_ratio_log"] = np.log(d["ls_ratio"].replace(0, np.nan)).fillna(0.0)
         # Z-score over ~3 days of 15m bars
-        ls_mean = d["ls_ratio_log"].rolling(288 * M, min_periods=10).mean()
-        ls_std = d["ls_ratio_log"].rolling(288 * M, min_periods=10).std()
-        d["ls_ratio_z"] = (d["ls_ratio_log"] - ls_mean) / ls_std.replace(0, np.nan)
-        d["ls_ratio_z"] = d["ls_ratio_z"].fillna(0.0)
+        d["ls_ratio_z"] = _zscore(d["ls_ratio_log"], 288 * M)
 
         feature_cols += ["ls_ratio", "ls_ratio_log", "ls_ratio_z"]
     else:
@@ -302,16 +297,10 @@ def add_features(
         # Imbalance: which side is getting liquidated more
         d["liq_imbalance"] = (d["long_liq_volume"] - d["short_liq_volume"]) / (d["total_liq_volume"] + 1.0)
         # Z-score of total liquidation volume
-        lv_mean = d["total_liq_volume"].rolling(96 * M, min_periods=10).mean()
-        lv_std = d["total_liq_volume"].rolling(96 * M, min_periods=10).std()
-        d["liq_volume_z"] = (d["total_liq_volume"] - lv_mean) / lv_std.replace(0, np.nan)
-        d["liq_volume_z"] = d["liq_volume_z"].fillna(0.0)
+        d["liq_volume_z"] = _zscore(d["total_liq_volume"], 96 * M)
         # Liquidation intensity: liq count relative to normal volume
         liq_intensity_raw = d["liq_count"] / (d["volume"] + 1.0)
-        li_mean = liq_intensity_raw.rolling(96 * M, min_periods=10).mean()
-        li_std = liq_intensity_raw.rolling(96 * M, min_periods=10).std()
-        d["liq_intensity"] = (liq_intensity_raw - li_mean) / li_std.replace(0, np.nan)
-        d["liq_intensity"] = d["liq_intensity"].fillna(0.0)
+        d["liq_intensity"] = _zscore(liq_intensity_raw, 96 * M)
         # Large liquidation ratio
         d["large_liq_ratio"] = d["large_liq_count"] / (d["liq_count"] + 1.0)
         # Price-liquidation divergence
@@ -320,9 +309,7 @@ def add_features(
 
         # Liquidation acceleration (momentum of liquidation volume)
         _liq_accel = d["total_liq_volume"].diff().diff().fillna(0.0).abs()
-        _la_mean = _liq_accel.rolling(96 * M, min_periods=10).mean()
-        _la_std = _liq_accel.rolling(96 * M, min_periods=10).std()
-        d["liq_accel_z"] = ((_liq_accel - _la_mean) / _la_std.replace(0, np.nan)).fillna(0.0)
+        d["liq_accel_z"] = _zscore(_liq_accel, 96 * M)
 
         feature_cols += ["liq_imbalance", "liq_volume_z", "liq_intensity",
                          "large_liq_ratio", "liq_price_div", "liq_accel_z"]
@@ -348,10 +335,7 @@ def add_features(
             d[col_close] = d[col_close].fillna(d["close"])  # fallback to Binance price
             d[f"spread_{exch_id}"] = (d["close"] - d[col_close]) / d["close"]
 
-            sp_mean = d[f"spread_{exch_id}"].rolling(96 * M, min_periods=10).mean()
-            sp_std = d[f"spread_{exch_id}"].rolling(96 * M, min_periods=10).std()
-            d[f"spread_{exch_id}_z"] = (d[f"spread_{exch_id}"] - sp_mean) / sp_std.replace(0, np.nan)
-            d[f"spread_{exch_id}_z"] = d[f"spread_{exch_id}_z"].fillna(0.0)
+            d[f"spread_{exch_id}_z"] = _zscore(d[f"spread_{exch_id}"], 96 * M)
 
             # Spread rate-of-change (1-hour momentum of spread)
             d[f"spread_{exch_id}_roc"] = d[f"spread_{exch_id}"].diff(4 * M).fillna(0.0)
@@ -367,13 +351,15 @@ def add_features(
     # BTC MARKET CONTEXT (for altcoins)
     # ──────────────────────────────────────────────────────
     if btc_df is not None and not btc_df.empty:
-        btc = btc_df[["timestamp", "close", "volume"]].copy().sort_values("timestamp")
-        btc = btc.rename(columns={"close": "btc_close", "volume": "btc_volume"})
-        btc["btc_r1"] = _safe_logret(btc["btc_close"])
-        btc["btc_r12"] = np.log(btc["btc_close"] / btc["btc_close"].shift(12 * M))
-        btc["btc_vol_96"] = btc["btc_r1"].rolling(96 * M).std(ddof=0)
-
-        btc_right = btc[["timestamp", "btc_close", "btc_volume", "btc_r1", "btc_r12", "btc_vol_96"]].dropna(subset=["timestamp"]).sort_values("timestamp")
+        if btc_enriched is not None:
+            btc_right = btc_enriched[["timestamp", "btc_close", "btc_volume", "btc_r1", "btc_r12", "btc_vol_96"]].dropna(subset=["timestamp"]).sort_values("timestamp")
+        else:
+            btc = btc_df[["timestamp", "close", "volume"]].copy().sort_values("timestamp")
+            btc = btc.rename(columns={"close": "btc_close", "volume": "btc_volume"})
+            btc["btc_r1"] = _safe_logret(btc["btc_close"])
+            btc["btc_r12"] = np.log(btc["btc_close"] / btc["btc_close"].shift(12 * M))
+            btc["btc_vol_96"] = btc["btc_r1"].rolling(96 * M).std(ddof=0)
+            btc_right = btc[["timestamp", "btc_close", "btc_volume", "btc_r1", "btc_r12", "btc_vol_96"]].dropna(subset=["timestamp"]).sort_values("timestamp")
         d = pd.merge_asof(
             d.sort_values("timestamp"),
             btc_right,
@@ -425,6 +411,13 @@ def add_features(
             for c in htf_cols:
                 d[c] = d[c].fillna(0.0)
             feature_cols += htf_cols
+        # Ensure neutral columns for any missing HTF timeframes
+        for tf_name in config.HTF_TIMEFRAMES:
+            pfx = f"htf_{tf_name}_"
+            if not any(c.startswith(pfx) for c in feature_cols):
+                for feat in ["rsi14", "trend", "atr_norm", "r1", "r6", "bb_pctb", "vol_ratio"]:
+                    d[pfx + feat] = 0.0
+                    feature_cols.append(pfx + feat)
     else:
         for tf_name in config.HTF_TIMEFRAMES:
             pfx = f"htf_{tf_name}_"
@@ -472,8 +465,8 @@ def add_features(
         dvol = dvol.sort_values("timestamp")
         d = pd.merge_asof(d, dvol, on="timestamp", direction="backward")
         d["dvol"] = d["dvol"].ffill().fillna(50.0)  # neutral ~50% IV
-        d["dvol_z"] = (d["dvol"] - d["dvol"].rolling(96 * M, min_periods=1).mean()) / \
-                       d["dvol"].rolling(96 * M, min_periods=1).std().replace(0, 1)
+        _dvol_roll = d["dvol"].rolling(96 * M, min_periods=1)
+        d["dvol_z"] = (d["dvol"] - _dvol_roll.mean()) / _dvol_roll.std().replace(0, 1)
         d["dvol_change"] = d["dvol"].diff(4 * M)  # 1-hour change
         d["dvol_change"] = d["dvol_change"].fillna(0.0)
         d["dvol_z"] = d["dvol_z"].fillna(0.0)
@@ -538,10 +531,7 @@ def add_features(
         fg = fear_greed_df[["timestamp", "fear_greed_raw"]].copy().sort_values("timestamp")
         d = pd.merge_asof(d, fg, on="timestamp", direction="backward")
         d["fear_greed"] = d["fear_greed_raw"].ffill().fillna(50.0) / 100.0
-        fg_mean = d["fear_greed"].rolling(60 * M, min_periods=10).mean()
-        fg_std = d["fear_greed"].rolling(60 * M, min_periods=10).std()
-        d["fear_greed_z"] = (d["fear_greed"] - fg_mean) / fg_std.replace(0, np.nan)
-        d["fear_greed_z"] = d["fear_greed_z"].fillna(0.0)
+        d["fear_greed_z"] = _zscore(d["fear_greed"], 60 * M)
         d["fear_greed_change"] = d["fear_greed"].diff(5 * 96 * M).fillna(0.0)
     else:
         d["fear_greed"] = 0.5
@@ -557,10 +547,7 @@ def add_features(
         d = pd.merge_asof(d, tvl, on="timestamp", direction="backward")
         d["defi_tvl"] = d["defi_tvl"].ffill().fillna(0.0)
         d["defi_tvl_change_7d"] = d["defi_tvl"].pct_change(7 * 96 * M).fillna(0.0)
-        tvl_mean = d["defi_tvl"].rolling(30 * 96 * M, min_periods=10).mean()
-        tvl_std = d["defi_tvl"].rolling(30 * 96 * M, min_periods=10).std()
-        d["defi_tvl_z"] = (d["defi_tvl"] - tvl_mean) / tvl_std.replace(0, np.nan)
-        d["defi_tvl_z"] = d["defi_tvl_z"].fillna(0.0)
+        d["defi_tvl_z"] = _zscore(d["defi_tvl"], 30 * 96 * M)
     else:
         d["defi_tvl_change_7d"] = d["defi_tvl_z"] = 0.0
     feature_cols += ["defi_tvl_change_7d", "defi_tvl_z"]

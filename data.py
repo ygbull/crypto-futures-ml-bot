@@ -62,6 +62,19 @@ class AsyncExecutor:
             "options": {"defaultType": market_type},
         })
 
+        # Persistent cross-exchange instances (avoid per-call create/destroy)
+        self._cross_exchanges = {}
+        try:
+            import config as _cfg
+            for exch_id in getattr(_cfg, "CROSS_EXCHANGES", []):
+                try:
+                    cls = getattr(ccxtpro, exch_id)
+                    self._cross_exchanges[exch_id] = cls({"enableRateLimit": True})
+                except Exception:
+                    pass
+        except ImportError:
+            pass
+
     # ──────────────────────────────────────────────────────
     # OHLCV
     # ──────────────────────────────────────────────────────
@@ -140,7 +153,8 @@ class AsyncExecutor:
         if df.empty:
             return df
         df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-        _save_cache(df, cache_file)
+        if all_rows:
+            _save_cache(df, cache_file)
 
         if len(df) > limit:
             df = df.tail(limit).reset_index(drop=True)
@@ -207,7 +221,8 @@ class AsyncExecutor:
         df = pd.concat([cached_df, new_df], ignore_index=True) if not cached_df.empty or not new_df.empty else pd.DataFrame(columns=["timestamp", "funding_rate"])
         if not df.empty:
             df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            _save_cache(df, cache_file)
+            if all_rows:
+                _save_cache(df, cache_file)
         return df
 
     # ──────────────────────────────────────────────────────
@@ -284,7 +299,8 @@ class AsyncExecutor:
         df = pd.concat([cached_df, new_df], ignore_index=True) if not cached_df.empty or not new_df.empty else pd.DataFrame(columns=["timestamp", "open_interest", "oi_value"])
         if not df.empty:
             df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            _save_cache(df, cache_file)
+            if all_rows:
+                _save_cache(df, cache_file)
         return df
 
     # ──────────────────────────────────────────────────────
@@ -363,7 +379,8 @@ class AsyncExecutor:
         df = pd.concat([cached_df, new_df], ignore_index=True) if not cached_df.empty or not new_df.empty else pd.DataFrame(columns=["timestamp", "taker_buy_vol", "total_vol"])
         if not df.empty:
             df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            _save_cache(df, cache_file)
+            if all_rows:
+                _save_cache(df, cache_file)
         return df
 
     # ──────────────────────────────────────────────────────
@@ -441,7 +458,8 @@ class AsyncExecutor:
         df = pd.concat([cached_df, new_df], ignore_index=True) if not cached_df.empty or not new_df.empty else pd.DataFrame(columns=["timestamp", "long_short_ratio"])
         if not df.empty:
             df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            _save_cache(df, cache_file)
+            if all_rows:
+                _save_cache(df, cache_file)
         return df
 
     # ──────────────────────────────────────────────────────
@@ -496,10 +514,14 @@ class AsyncExecutor:
                     last_ts = int(cached_df["timestamp"].max().timestamp() * 1000)
                     fetch_since = last_ts + 1
 
-            exch = None
+            # Use persistent cross-exchange instance if available
+            exch = self._cross_exchanges.get(exch_id) if hasattr(self, '_cross_exchanges') else None
+            _owned_exch = False
             try:
-                exch_cls = getattr(ccxtpro, exch_id)
-                exch = exch_cls({"enableRateLimit": True})
+                if exch is None:
+                    exch_cls = getattr(ccxtpro, exch_id)
+                    exch = exch_cls({"enableRateLimit": True})
+                    _owned_exch = True
 
                 all_rows = []
                 cur_since = fetch_since
@@ -530,7 +552,8 @@ class AsyncExecutor:
                 df = pd.concat([cached_df, new_df], ignore_index=True) if not cached_df.empty or not new_df.empty else pd.DataFrame()
                 if not df.empty:
                     df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-                    _save_cache(df, cache_file)
+                    if all_rows:
+                        _save_cache(df, cache_file)
                     if len(df) > limit:
                         df = df.tail(limit).reset_index(drop=True)
                 results[exch_id] = df
@@ -539,7 +562,7 @@ class AsyncExecutor:
                 logger.warning("%s fetch failed for %s: %s", exch_id, symbol, e)
                 results[exch_id] = pd.DataFrame()
             finally:
-                if exch is not None:
+                if _owned_exch and exch is not None:
                     try:
                         await exch.close()
                     except Exception:
@@ -617,7 +640,8 @@ class AsyncExecutor:
         df = pd.concat([cached_df, new_df], ignore_index=True) if not cached_df.empty or not new_df.empty else pd.DataFrame(columns=["timestamp", "dvol"])
         if not df.empty:
             df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            _save_cache(df, cache_file)
+            if all_rows:
+                _save_cache(df, cache_file)
         return df
 
     # ──────────────────────────────────────────────────────
@@ -795,5 +819,13 @@ class AsyncExecutor:
         return float(bal[currency]["free"])
 
     async def close(self):
+        # Close persistent cross-exchange instances
+        if hasattr(self, '_cross_exchanges'):
+            for exch in self._cross_exchanges.values():
+                try:
+                    await exch.close()
+                except Exception:
+                    pass
+            self._cross_exchanges.clear()
         if self.exchange:
             await self.exchange.close()

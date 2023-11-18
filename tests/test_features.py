@@ -227,3 +227,65 @@ def test_dxy_roc_all_zero_with_insufficient_bars():
     result, feature_cols = add_features(df, macro_df=macro)
     assert (result["dxy_roc"] == 0.0).all(), \
         "Expected all-zero dxy_roc with only 1200 bars (pct_change(1920) needs 1921)"
+
+
+def test_zscore_helper_uses_ddof1():
+    """_zscore helper must use ddof=1 (pandas default) for Group B z-scores."""
+    from features import _zscore
+    s = pd.Series([1.0, 2.0, 3.0, 4.0, 5.0])
+    result = _zscore(s, 3, min_periods=1)
+    r = s.rolling(3, min_periods=1)
+    expected = ((s - r.mean()) / r.std().replace(0, np.nan)).fillna(0.0)
+    pd.testing.assert_series_equal(result, expected)
+
+
+def test_htf_partial_failure_produces_neutral_columns():
+    """When some HTF timeframes fail (empty DataFrames), neutral columns must still be created."""
+    import config
+    n = 2000
+    df = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=n, freq="15min"),
+        "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0,
+    })
+    htf_feats = ["rsi14", "trend", "atr_norm", "r1", "r6", "bb_pctb", "vol_ratio"]
+
+    # Case 1: Both HTFs empty -- should get neutral columns for both
+    htf_dfs_empty = {"1h": pd.DataFrame(), "4h": pd.DataFrame()}
+    result1, fc1 = add_features(df.copy(), htf_dfs=htf_dfs_empty)
+    for tf in config.HTF_TIMEFRAMES:
+        for feat in htf_feats:
+            col = f"htf_{tf}_{feat}"
+            assert col in fc1, f"Missing neutral column (both empty): {col}"
+            assert col in result1.columns, f"Missing column in DataFrame (both empty): {col}"
+
+    # Case 2: Partial failure -- 1h succeeds, 4h fails (the riskiest case)
+    htf_1h = df[["timestamp", "open", "high", "low", "close", "volume"]].copy()
+    htf_dfs_partial = {"1h": htf_1h, "4h": pd.DataFrame()}
+    result2, fc2 = add_features(df.copy(), htf_dfs=htf_dfs_partial)
+    for feat in htf_feats:
+        # 1h features should exist (computed from real data)
+        assert f"htf_1h_{feat}" in fc2, f"Missing 1h column (partial): htf_1h_{feat}"
+        # 4h features must also exist as neutral zeros (not missing!)
+        assert f"htf_4h_{feat}" in fc2, f"Missing neutral 4h column (partial): htf_4h_{feat}"
+        assert f"htf_4h_{feat}" in result2.columns, f"Missing 4h in DataFrame (partial): htf_4h_{feat}"
+
+
+def test_dvol_z_single_rolling_object_matches_separate():
+    """
+    Verify that computing rolling mean and std from a single rolling object
+    produces identical results to two separate rolling() calls.
+    This validates the features.py dvol_z consolidation optimization.
+    """
+    rng = np.random.RandomState(42)
+    series = pd.Series(rng.uniform(30, 80, 2000))
+    window = 96 * config.BAR_MULT
+
+    # Original: two separate rolling() calls
+    original_z = (series - series.rolling(window, min_periods=1).mean()) / \
+                  series.rolling(window, min_periods=1).std().replace(0, 1)
+
+    # Optimized: single rolling object
+    roll = series.rolling(window, min_periods=1)
+    optimized_z = (series - roll.mean()) / roll.std().replace(0, 1)
+
+    pd.testing.assert_series_equal(original_z, optimized_z, check_names=False)

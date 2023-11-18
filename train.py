@@ -1,12 +1,13 @@
 """Phase 3: Load prepared data → Feature selection → Train ensemble models."""
 
 import gc
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
-from joblib import dump
+from joblib import dump, load
 from xgboost import XGBClassifier
 from sklearn.metrics import roc_auc_score
 from concurrent.futures import ProcessPoolExecutor
@@ -15,7 +16,7 @@ import multiprocessing as mp
 import config
 from ensemble import (
     get_available_model_types, train_single_model as ensemble_train,
-    predict_ensemble, fit_calibrator,
+    predict_ensemble, fit_calibrator, rank_average_cdf,
 )
 from utils import ensure_dir, symbol_to_filename, save_json
 
@@ -32,7 +33,52 @@ def train_single_model(X_train, y_train, X_val, y_val):
     return ensemble_train("xgb", X_train, y_train, X_val, y_val)
 
 
-def train_symbol_rolling(symbol, ds, feature_cols):
+def _training_config_hash():
+    """Hash of training-relevant config. Change → incremental falls back to full retrain.
+    Excludes nthread/n_jobs/thread_count (parallelism doesn't affect model output)."""
+    cfg = {
+        "xgb": {k: v for k, v in config.XGB_PARAMS.items() if k != "nthread"},
+        "lgbm": {k: v for k, v in config.LGBM_PARAMS.items() if k != "n_jobs"},
+        "cat": {k: v for k, v in config.CATBOOST_PARAMS.items() if k != "thread_count"},
+        "retrain_period": config.RETRAIN_PERIOD,
+        "min_train_bars": config.MIN_TRAIN_BARS,
+        "val_bars": config.VAL_BARS,
+        "H": config.H,
+        "calibrate": config.CALIBRATE_PROBS,
+        "early_stopping": config.EARLY_STOPPING_ROUNDS,
+        "ensemble_types": config.ENSEMBLE_TYPES,
+    }
+    return hashlib.md5(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+
+
+def _check_incremental_compat(model_path, current_feature_cols, current_config_hash):
+    """
+    Check saved model compatibility for incremental training.
+    Returns existing_models_list if compatible, None otherwise.
+    """
+    if not os.path.isfile(model_path):
+        print(f"  Incremental: no existing model, full train")
+        return None
+    try:
+        saved = load(model_path)
+    except Exception:
+        print(f"  Incremental: failed to load existing model, full train")
+        return None
+    if saved.get("feature_cols", []) != current_feature_cols:
+        print(f"  Incremental: feature_cols changed, full retrain required")
+        return None
+    if saved.get("config_hash", "") != current_config_hash:
+        print(f"  Incremental: training config changed, full retrain required")
+        return None
+    if "models_list" not in saved:
+        print(f"  Incremental: no models_list in saved model, full train")
+        return None
+    print(f"  Incremental: loaded {len(saved['models_list'])} existing windows")
+    return saved["models_list"]
+
+
+def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
+                         existing_models_list=None):
     """
     Rolling (expanding window) retraining with ensemble models.
     Each window trains XGBoost + LightGBM + CatBoost, combines via rank averaging.
@@ -46,11 +92,11 @@ def train_symbol_rolling(symbol, ds, feature_cols):
     X = ds[feature_cols].astype(float)
     y = ds["y"].astype(int)
     n = len(ds)
+    X_np = X.values  # already float from line above
+    y_np = y.values
 
     base_rate = float(y.mean())
     print(f"  Rows: {n}, base rate: {base_rate:.2%}")
-
-    models_list = []
 
     min_train = config.MIN_TRAIN_BARS
     val_bars = config.VAL_BARS
@@ -62,79 +108,154 @@ def train_symbol_rolling(symbol, ds, feature_cols):
 
     print(f"  Retrain windows: {len(retrain_points)}")
 
+    # --- Incremental mode: reuse existing windows ---
+    if existing_models_list:
+        existing_cutoffs = {m["cutoff_idx"] for m in existing_models_list}
+        new_points = [c for c in retrain_points if c not in existing_cutoffs]
+        if not new_points:
+            print(f"  Incremental: all {len(retrain_points)} windows exist, nothing to train")
+            # Return existing result with updated metadata
+            return {
+                "models_list": existing_models_list,
+                "feature_cols": feature_cols,
+                "config_hash": _training_config_hash(),
+                "base_rate": base_rate,
+                "trained_at": datetime.now(timezone.utc).isoformat(),
+                "model_types": model_types,
+            }
+        print(f"  Incremental: {len(existing_cutoffs)} existing + "
+              f"{len(new_points)} new windows (of {len(retrain_points)} total)")
+        # Carry forward existing windows, only loop over new ones
+        models_list = list(existing_models_list)
+        retrain_points = new_points
+    else:
+        models_list = []
+
+    idx_all = np.arange(n)
+
     for cutoff in retrain_points:
         val_start = cutoff - val_bars
         train_end = val_start
 
-        idx_all = np.arange(n)
         idx_train = idx_all[:train_end]
         idx_train_p = purge_and_embargo(idx_train, val_start=train_end, H=config.H)
 
         if len(idx_train_p) < 1000:
             continue
 
-        X_train, y_train_arr = X.iloc[idx_train_p], y.iloc[idx_train_p]
+        X_train, y_train_arr = X_np[idx_train_p], y_np[idx_train_p]
 
         # Split validation: 60% for early stopping, 40% for calibration
         val_split = val_start + int(val_bars * 0.6)
-        X_val_es = X.iloc[val_start:val_split]
-        y_val_es = y.iloc[val_start:val_split]
-        X_val_cal = X.iloc[val_split:cutoff]
-        y_val_cal = y.iloc[val_split:cutoff]
+        X_val_es = X_np[val_start:val_split]
+        y_val_es = y_np[val_start:val_split]
+        X_val_cal = X_np[val_split:cutoff]
+        y_val_cal = y_np[val_split:cutoff]
 
         # Train each model type
         models_dict = {}
         best_iters = {}
-        for mtype in model_types:
+        if n_workers == 1 and len(model_types) > 1:
+            # Parallel model training: lower per-model threads to avoid oversubscription
+            from concurrent.futures import ThreadPoolExecutor
+            _par_nthread = max(1, (os.cpu_count() or 2) // len(model_types))
+            _orig_xgb_nthread = config.XGB_PARAMS.get("nthread", 2)
+            _orig_lgbm_njobs = config.LGBM_PARAMS.get("n_jobs", 2)
+            _orig_cat_threads = config.CATBOOST_PARAMS.get("thread_count", 2)
+            config.XGB_PARAMS["nthread"] = _par_nthread
+            config.LGBM_PARAMS["n_jobs"] = _par_nthread
+            config.CATBOOST_PARAMS["thread_count"] = _par_nthread
             try:
-                model, best_iter = ensemble_train(
-                    mtype, X_train, y_train_arr, X_val_es, y_val_es
-                )
-                if model is not None:
-                    models_dict[mtype] = model
-                    best_iters[mtype] = best_iter
-            except Exception as e:
-                print(f"    {mtype} failed for window {cutoff}: {e}")
+                with ThreadPoolExecutor(max_workers=len(model_types)) as pool:
+                    futures = {mt: pool.submit(ensemble_train, mt, X_train, y_train_arr, X_val_es, y_val_es)
+                               for mt in model_types}
+                    for mt, fut in futures.items():
+                        try:
+                            model, best_iter = fut.result()
+                            if model is not None:
+                                models_dict[mt] = model
+                                best_iters[mt] = best_iter
+                        except Exception as e:
+                            print(f"    {mt} failed for window {cutoff}: {e}")
+            finally:
+                config.XGB_PARAMS["nthread"] = _orig_xgb_nthread
+                config.LGBM_PARAMS["n_jobs"] = _orig_lgbm_njobs
+                config.CATBOOST_PARAMS["thread_count"] = _orig_cat_threads
+        else:
+            for mtype in model_types:
+                try:
+                    model, best_iter = ensemble_train(
+                        mtype, X_train, y_train_arr, X_val_es, y_val_es
+                    )
+                    if model is not None:
+                        models_dict[mtype] = model
+                        best_iters[mtype] = best_iter
+                except Exception as e:
+                    print(f"    {mtype} failed for window {cutoff}: {e}")
 
         if not models_dict:
             print(f"    ⚠️ All model types failed for window {cutoff}")
             continue
 
-        window_base_rate = float(y.iloc[:max(1, val_start)].mean())
+        window_base_rate = float(y_np[:max(1, val_start)].mean())
 
         # Compute ensemble AUC on early-stopping val set only (not calibration holdout)
-        X_val_full = X.iloc[val_start:val_split]
-        y_val_full = y.iloc[val_start:val_split]
+        X_val_full = X_np[val_start:val_split]
+        y_val_full = y_np[val_start:val_split]
 
-        # Store per-model validation CDFs for CDF-based rank averaging
+        # Cache per-model probs to avoid redundant predict_proba calls
         val_cdfs = {}
+        model_val_probs = {}
         for mtype, model in models_dict.items():
             try:
-                mtype_probs = model.predict_proba(X_val_full.values)[:, 1]
-                val_cdfs[mtype] = np.sort(mtype_probs)
+                probs = model.predict_proba(X_val_full)[:, 1]
+                val_cdfs[mtype] = np.sort(probs)
+                model_val_probs[mtype] = probs
             except Exception:
                 pass
 
-        ensemble_probs_val = predict_ensemble(models_dict, X_val_full, val_cdfs=val_cdfs)
+        # AUC from cached probs via rank_average_cdf (no re-prediction)
+        if model_val_probs:
+            ensemble_probs_val = rank_average_cdf(
+                list(model_val_probs.values()), val_cdfs, list(model_val_probs.keys())
+            )
+        else:
+            ensemble_probs_val = predict_ensemble(models_dict, X_val_full, val_cdfs=val_cdfs)
         try:
             auc = float(roc_auc_score(y_val_full, ensemble_probs_val))
         except ValueError:
             auc = 0.5
 
-        # Fit calibrator on calibration portion only (Train/live parity)
-        # Uses CDF-ranked predictions matching backtest and live inference
+        # Calibration with cached probs
         calibrator = None
         subset_calibrators = {}
         if config.CALIBRATE_PROBS and len(X_val_cal) >= 20:
-            cal_probs = predict_ensemble(models_dict, X_val_cal, val_cdfs=val_cdfs)
-            calibrator = fit_calibrator(cal_probs, y_val_cal.values)
+            # Cache calibration-set probs (avoid re-prediction)
+            model_cal_probs = {}
+            for mtype, model in models_dict.items():
+                try:
+                    model_cal_probs[mtype] = model.predict_proba(X_val_cal)[:, 1]
+                except Exception:
+                    pass
 
-            # Fit per-subset calibrators for PREDICT_MODELS deployments
+            # Full-ensemble calibrator from cached probs
+            if model_cal_probs:
+                cal_probs = rank_average_cdf(
+                    list(model_cal_probs.values()), val_cdfs, list(model_cal_probs.keys())
+                )
+            else:
+                cal_probs = predict_ensemble(models_dict, X_val_cal, val_cdfs=val_cdfs)
+            calibrator = fit_calibrator(cal_probs, y_val_cal)
+
+            # Per-subset calibrators reuse cached cal probs (no re-prediction)
             for mtype in models_dict:
-                subset = {mtype: models_dict[mtype]}
-                subset_cdfs = {mtype: val_cdfs[mtype]} if mtype in val_cdfs else {}
-                sub_probs = predict_ensemble(subset, X_val_cal, val_cdfs=subset_cdfs)
-                sub_cal = fit_calibrator(sub_probs, y_val_cal.values)
+                if mtype not in model_cal_probs or mtype not in val_cdfs:
+                    continue
+                subset_cdfs = {mtype: val_cdfs[mtype]}
+                sub_probs = rank_average_cdf(
+                    [model_cal_probs[mtype]], subset_cdfs, [mtype]
+                )
+                sub_cal = fit_calibrator(sub_probs, y_val_cal)
                 if sub_cal is not None:
                     subset_calibrators[mtype] = sub_cal
 
@@ -163,6 +284,7 @@ def train_symbol_rolling(symbol, ds, feature_cols):
     return {
         "models_list": models_list,
         "feature_cols": feature_cols,
+        "config_hash": _training_config_hash(),
         "base_rate": base_rate,
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "model_types": model_types,
@@ -220,14 +342,14 @@ def select_features(X, y, feature_cols):
     y_sel = y.iloc[:safe_end]
 
     # 1. Correlation pruning on pre-test data only
+    # KEEP pd.corr() for the matrix -- np.corrcoef differs when ANY column has NaN
     corr = X_sel[feature_cols].corr().abs()
+    corr_values = corr.values
+    variances = X_sel[feature_cols].var().values  # precompute once
+    upper_i, upper_j = np.where(np.triu(corr_values, k=1) > 0.90)
     drop_cols = set()
-    for i in range(len(feature_cols)):
-        for j in range(i + 1, len(feature_cols)):
-            if corr.iloc[i, j] > 0.90:
-                var_i = X_sel[feature_cols[i]].var()
-                var_j = X_sel[feature_cols[j]].var()
-                drop_cols.add(feature_cols[j] if var_i >= var_j else feature_cols[i])
+    for i, j in zip(upper_i, upper_j):
+        drop_cols.add(feature_cols[j] if variances[i] >= variances[j] else feature_cols[i])
 
     pruned = [c for c in feature_cols if c not in drop_cols]
 
@@ -260,7 +382,7 @@ def select_features(X, y, feature_cols):
     return selected
 
 
-def load_and_train(symbol):
+def load_and_train(symbol, n_workers=1, incremental=False, max_windows=None):
     """Load prepared data and train. Runs in subprocess — reads from disk, no pickle overhead."""
     fname = symbol_to_filename(symbol)
     parquet_path = f"{PREPARED_DIR}/{fname}.parquet"
@@ -282,8 +404,17 @@ def load_and_train(symbol):
                          "hash_rate_roc_30d", "n_unique_addresses_roc_30d"}
     feature_cols = [c for c in feature_cols if c not in ALT_DATA_FEATURES]
 
+    # --- Incremental: load existing model and check compatibility ---
+    existing_models_list = None
+    if incremental:
+        model_path = f"{config.MODEL_DIR}/{symbol_to_filename(symbol)}.joblib"
+        existing_models_list = _check_incremental_compat(
+            model_path, feature_cols, _training_config_hash()
+        )
+
     if config.ROLLING_RETRAIN:
-        result = train_symbol_rolling(symbol, ds, feature_cols)
+        result = train_symbol_rolling(symbol, ds, feature_cols, n_workers=n_workers,
+                                      existing_models_list=existing_models_list)
     else:
         result = train_symbol_static(symbol, ds, feature_cols)
 
@@ -309,11 +440,26 @@ def load_and_train(symbol):
         ]
     save_json(f"{config.MODEL_DIR}/{fname}.meta.json", train_meta)
 
+    # Prune old windows if max_windows specified (for deployment, not backtest)
+    if incremental and max_windows and "models_list" in result:
+        if len(result["models_list"]) > max_windows:
+            result["models_list"] = result["models_list"][-max_windows:]
+            dump(result, f"{config.MODEL_DIR}/{fname}.joblib")
+            print(f"  Pruned to last {max_windows} windows")
+
     print(f"  ✅ Saved: {config.MODEL_DIR}/{fname}.joblib")
     return train_meta
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--incremental", action="store_true",
+                        help="Only train new windows, reuse existing models")
+    parser.add_argument("--max-windows", type=int, default=None,
+                        help="Keep only the last N windows (for EC2 deployment)")
+    args = parser.parse_args()
+
     ensure_dir(config.MODEL_DIR)
 
     # Find prepared symbols
@@ -331,22 +477,25 @@ def main():
 
     _nthread = config.XGB_PARAMS.get("nthread", 2)
     n_workers = max(1, min(len(symbols), (mp.cpu_count() or 2) // max(2, _nthread)))
+    mode = "incremental" if args.incremental else "full"
     print(f"{'=' * 60}")
     print(f"TRAINING ({n_workers} worker{'s' if n_workers > 1 else ''}, "
-          f"{'rolling' if config.ROLLING_RETRAIN else 'static'}, nthread={_nthread})")
+          f"{'rolling' if config.ROLLING_RETRAIN else 'static'}, "
+          f"nthread={_nthread}, mode={mode})")
     print(f"{'=' * 60}")
 
     if n_workers == 1:
-        # Sequential mode: avoids fork overhead and memory doubling on low-core machines
         for s in symbols:
             try:
-                load_and_train(s)
+                load_and_train(s, n_workers=1, incremental=args.incremental,
+                              max_windows=args.max_windows)
             except Exception as e:
                 print(f"❌ {s} failed: {e}")
             gc.collect()
     else:
         with ProcessPoolExecutor(max_workers=n_workers) as pool:
-            futures = {s: pool.submit(load_and_train, s) for s in symbols}
+            futures = {s: pool.submit(load_and_train, s, n_workers,
+                                      args.incremental, args.max_windows) for s in symbols}
             for s, future in futures.items():
                 try:
                     future.result()

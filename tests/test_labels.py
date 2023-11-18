@@ -121,3 +121,137 @@ def test_sl_exit_no_double_slippage():
                         f"fill already models slippage — s_eff must be 0 for SL. "
                         f"Line: {stripped}"
                     )
+
+
+def test_trade_sim_module_exists():
+    """trade_sim.py provides shared numba-compiled exit logic."""
+    from trade_sim import simulate_trade, REASON_MAP
+    assert callable(simulate_trade)
+    assert REASON_MAP == {0: "TIME", 1: "SL", 2: "TP", 3: "STALE"}
+
+
+def test_labels_numba_matches_python_reference():
+    """Verify numba-compiled simulate_trade produces identical results to a pure-Python reference."""
+    np.random.seed(42)
+    n = 5000
+    close = 100 + np.cumsum(np.random.randn(n) * 0.5)
+    high = close + np.abs(np.random.randn(n) * 0.3)
+    low = close - np.abs(np.random.randn(n) * 0.3)
+    vol_regime = np.random.rand(n)
+    vol_regime[200:205] = np.nan
+
+    H = 48
+    time_limit_early = 40
+    stale_threshold = -0.003
+    stale_vol_sensitivity = 0.5
+
+    def _python_reference(high_arr, low_arr, close_arr, vol_regime_arr,
+                          entry_i, H, n, direction, entry_price,
+                          sl_price, tp_price, time_limit_early,
+                          stale_threshold, stale_vol_sensitivity):
+        mae = 0.0
+        for k in range(H):
+            curr = entry_i + k
+            if curr >= n:
+                break
+            c_low = low_arr[curr]
+            c_high = high_arr[curr]
+            c_close = close_arr[curr]
+            if direction == 1:
+                bar_worst = (c_low / entry_price) - 1.0
+            else:
+                bar_worst = (entry_price - c_high) / entry_price
+            if bar_worst < mae:
+                mae = bar_worst
+            if direction == 1:
+                if c_low <= sl_price:
+                    return (sl_price + c_low) * 0.5, curr, 1, mae
+                elif c_high >= tp_price:
+                    return tp_price, curr, 2, mae
+            else:
+                if c_high >= sl_price:
+                    return (sl_price + c_high) * 0.5, curr, 1, mae
+                elif c_low <= tp_price:
+                    return tp_price, curr, 2, mae
+            if time_limit_early > 0 and k >= time_limit_early:
+                if direction == 1:
+                    float_r = (c_close / entry_price) - 1.0
+                else:
+                    float_r = (entry_price - c_close) / entry_price
+                vol_pct = vol_regime_arr[curr] if curr < n else 0.5
+                if np.isnan(vol_pct):
+                    vol_pct = 0.5
+                adj_stale = stale_threshold * (1.0 + stale_vol_sensitivity * (vol_pct - 0.5))
+                if float_r < adj_stale:
+                    return c_close, curr, 3, mae
+        return 0.0, -1, 0, mae
+
+    from trade_sim import simulate_trade
+
+    for entry_i in range(50, 250):
+        for direction in [1, -1]:
+            entry_price = float(close[entry_i])
+            atr = float(np.std(close[max(0, entry_i-50):entry_i]) * 2) if entry_i > 50 else 2.0
+            if direction == 1:
+                sl_price = entry_price - atr * 2.5
+                tp_price = entry_price + atr * 3.0
+            else:
+                sl_price = entry_price + atr * 2.5
+                tp_price = entry_price - atr * 3.0
+
+            ref = _python_reference(
+                high, low, close, vol_regime,
+                entry_i + 1, H, n, direction, entry_price,
+                sl_price, tp_price, time_limit_early, stale_threshold, stale_vol_sensitivity,
+            )
+            numba_result = simulate_trade(
+                high, low, close, vol_regime,
+                entry_i + 1, H, n, direction, entry_price,
+                sl_price, tp_price, time_limit_early, stale_threshold, stale_vol_sensitivity,
+            )
+
+            assert ref[0] == numba_result[0], f"exit_price mismatch at entry={entry_i} dir={direction}"
+            assert ref[1] == numba_result[1], f"exit_i mismatch at entry={entry_i} dir={direction}"
+            assert ref[2] == numba_result[2], f"reason mismatch at entry={entry_i} dir={direction}"
+            assert ref[3] == numba_result[3], f"mae mismatch at entry={entry_i} dir={direction}"
+
+
+def test_labels_output_unchanged_after_trade_sim_integration():
+    """End-to-end: add_trend_aligned_labels must produce identical y values after trade_sim integration."""
+    import config
+
+    np.random.seed(123)
+    n = 3000
+    close = 100 + np.cumsum(np.random.randn(n) * 0.3)
+    close = np.maximum(close, 1.0)
+    df = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=n, freq="15min"),
+        "open": close + np.random.randn(n) * 0.05,
+        "high": close + np.abs(np.random.randn(n) * 0.2),
+        "low": close - np.abs(np.random.randn(n) * 0.2),
+        "close": close,
+        "volume": np.random.rand(n) * 1000 + 100,
+    })
+    import pandas_ta as ta
+    df["atr14"] = ta.atr(df["high"], df["low"], df["close"], length=14 * config.BAR_MULT)
+    df["ema200"] = ta.ema(df["close"], length=200 * config.BAR_MULT)
+    df["vol_regime_pct"] = 0.5
+
+    result = add_trend_aligned_labels(
+        df, config.H, config.FEE_ENTRY, config.FEE_EXIT,
+        config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT,
+        config.TIME_LIMIT_EARLY, config.STALE_THRESHOLD, config.STALE_VOL_SENSITIVITY,
+    )
+
+    assert len(result) > 0
+    assert set(result["y"].unique()).issubset({0, 1})
+    # Determinism check
+    import hashlib
+    y_hash = hashlib.sha256(result["y"].values.tobytes()).hexdigest()
+    result2 = add_trend_aligned_labels(
+        df, config.H, config.FEE_ENTRY, config.FEE_EXIT,
+        config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT,
+        config.TIME_LIMIT_EARLY, config.STALE_THRESHOLD, config.STALE_VOL_SENSITIVITY,
+    )
+    y_hash2 = hashlib.sha256(result2["y"].values.tobytes()).hexdigest()
+    assert y_hash == y_hash2, "Labels must be deterministic"

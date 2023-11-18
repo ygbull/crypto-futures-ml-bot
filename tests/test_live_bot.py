@@ -18,7 +18,9 @@ if "aiohttp" not in sys.modules:
     _aiohttp.ClientTimeout = lambda **kw: None
     sys.modules["aiohttp"] = _aiohttp
 
+import asyncio
 import numpy as np
+import pandas as pd
 import pytest
 
 import config
@@ -1016,3 +1018,38 @@ async def test_ghost_position_reconcile_fallback_to_ticker():
     assert "SOL/USDT" not in state["positions"]
     # Short from 50, ticker at 48 -> profitable
     assert state["equity"] > 5000.0, "Short profit should increase equity"
+
+
+@pytest.mark.asyncio
+async def test_live_safe_fetch_timeout_returns_fallback():
+    """_live_safe_fetch returns fallback on timeout."""
+    async def _slow():
+        await asyncio.sleep(10)
+
+    result = await live_bot._live_safe_fetch(_slow(), "test", fallback={"empty": True}, timeout=0.1)
+    assert result == {"empty": True}
+
+
+@pytest.mark.asyncio
+async def test_live_safe_fetch_exception_returns_fallback():
+    """_live_safe_fetch returns fallback on exception."""
+    async def _fail():
+        raise ConnectionError("test error")
+
+    result = await live_bot._live_safe_fetch(_fail(), "test", timeout=5)
+    assert isinstance(result, pd.DataFrame)
+    assert result.empty
+
+
+def test_fetch_symbol_data_does_not_mutate_state():
+    """
+    Structural test: fetch_symbol_data must not access or mutate bot state.
+    This confirms it's safe to call in parallel across symbols.
+    """
+    import inspect
+    from live_bot import fetch_symbol_data
+    source = inspect.getsource(fetch_symbol_data)
+    assert "state[" not in source, "fetch_symbol_data must not access state dict"
+    assert "positions[" not in source, "fetch_symbol_data must not access positions"
+    assert "save_state" not in source, "fetch_symbol_data must not call save_state"
+    assert "equity" not in source, "fetch_symbol_data must not reference equity"

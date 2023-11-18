@@ -347,3 +347,20 @@ def test_liquidity_penalty_not_in_portfolio_backtest_only():
             "labels.py and/or backtest.py. This creates a train-test cost model mismatch. "
             "Remove it from backtest_portfolio.py for consistency with the training pipeline."
         )
+
+
+def test_trade_sim_used_in_all_offline_paths():
+    """All offline triple-barrier loops should use the shared trade_sim module (invariant #4)."""
+    import inspect
+    from labels import add_trend_aligned_labels
+    from backtest import backtest_bidirectional_quant
+    from backtest_portfolio import precompute_candidates
+    labels_src = inspect.getsource(add_trend_aligned_labels)
+    backtest_src = inspect.getsource(backtest_bidirectional_quant)
+    portfolio_src = inspect.getsource(precompute_candidates)
+    assert "simulate_trade" in labels_src or "_simulate_trade" in labels_src, \
+        "labels.py should use shared trade_sim"
+    assert "simulate_trade" in backtest_src or "_simulate_trade" in backtest_src, \
+        "backtest.py should use shared trade_sim"
+    assert "simulate_trade" in portfolio_src or "_simulate_trade" in portfolio_src, \
+        "backtest_portfolio.py should use shared trade_sim"

@@ -1,7 +1,8 @@
-# Environment
+# Environment & deployment (sensitive)
 .env
 .env.production
 docker-compose.override.yml
+DEPLOYMENT.md
 
 # Models
 /models/
@@ -37,6 +38,7 @@ htmlcov/
 /logs/bot_state.json
 /logs/*.jsonl
 *.log
+dry_run.log
 
 # Numba cache
 __pycache__/
