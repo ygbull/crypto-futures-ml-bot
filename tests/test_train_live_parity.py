@@ -54,19 +54,19 @@ def test_merge_asof_backward_only():
 # ── Purge & embargo ──
 
 def test_purge_removes_H_bars():
-    """purge_and_embargo must remove H bars before val_start."""
+    """purge_and_embargo must remove H+1 bars before val_start (accounts for TIME exit)."""
     train_idx = np.arange(500)
     H = 48
     val_start = 400
     result = purge_and_embargo(train_idx, val_start, H)
-    assert result.max() < val_start - H
-    assert len(result) == val_start - H
+    assert result.max() < val_start - H - 1
+    assert len(result) == val_start - H - 1
 
 
 # ── Feature selection ──
 
 def test_feature_selection_safe_end():
-    """Feature selection uses only pre-test data (safe_end = first_test - H)."""
+    """Feature selection uses only pre-test data (safe_end = first_test - H - 1)."""
     np.random.seed(42)
     n = 35000
     X = pd.DataFrame({f"f{i}": np.random.randn(n) for i in range(20)})
@@ -96,8 +96,8 @@ def test_max_features_enforced():
 
 
 def test_feature_selection_purge_gap():
-    """H6: Feature selection eval set must start at sel_train_end + H (purge gap)."""
-    from unittest.mock import patch, MagicMock
+    """H6: Feature selection must have gap > H+1 between train and eval to prevent TIME exit parity."""
+    from unittest.mock import patch
 
     np.random.seed(42)
     n = 35000
@@ -105,26 +105,19 @@ def test_feature_selection_purge_gap():
     y = pd.Series(np.random.randint(0, 2, n))
     feature_cols = list(X.columns)
 
-    first_test = config.MIN_TRAIN_BARS + config.VAL_BARS
-    safe_end = first_test - config.H
-    sel_train_end = int(safe_end * 0.7)
-
-    captured_eval_sets = []
-    original_fit = None
+    captured = {"train_max": [], "eval_min": []}
 
     class CapturingModel:
-        """Wraps XGBClassifier to capture eval_set indices."""
+        """Wraps XGBClassifier to capture train/eval boundaries."""
         def __init__(self, **kwargs):
             from xgboost import XGBClassifier
             self._model = XGBClassifier(**kwargs)
 
         def fit(self, X_train, y_train, eval_set=None, **kwargs):
+            captured["train_max"].append(X_train.index.max())
             if eval_set:
-                for X_eval, y_eval in eval_set:
-                    captured_eval_sets.append({
-                        "start_idx": X_eval.index[0] if hasattr(X_eval, 'index') else 0,
-                        "length": len(X_eval),
-                    })
+                for X_eval, _ in eval_set:
+                    captured["eval_min"].append(X_eval.index.min())
             return self._model.fit(X_train, y_train, eval_set=eval_set, **kwargs)
 
         def __getattr__(self, name):
@@ -133,11 +126,55 @@ def test_feature_selection_purge_gap():
     with patch("train.XGBClassifier", CapturingModel):
         select_features(X, y, feature_cols)
 
-    assert len(captured_eval_sets) > 0, "No eval_set captured"
-    eval_start = captured_eval_sets[0]["start_idx"]
-    assert eval_start >= sel_train_end + config.H, (
-        f"Eval set starts at {eval_start}, expected >= {sel_train_end + config.H} "
-        f"(sel_train_end={sel_train_end} + H={config.H})"
+    assert captured["train_max"] and captured["eval_min"], "No train/eval data captured"
+    train_max = max(captured["train_max"])
+    eval_min = min(captured["eval_min"])
+    gap = eval_min - train_max
+    # Last train sample at train_max has TIME exit reading open_arr[train_max + 1 + H].
+    # This must NOT reach eval_min, so: train_max + 1 + H < eval_min, i.e., gap > H + 1.
+    assert gap > config.H + 1, (
+        f"Gap between train max idx ({train_max}) and eval start ({eval_min}) is {gap}, "
+        f"must be > {config.H + 1} to prevent TIME exit label drifting into eval"
+    )
+
+
+def test_feature_selection_safe_end_boundary():
+    """Outer safe_end must be first_test - H - 1 so no label reaches test data via TIME exit."""
+    from unittest.mock import patch
+
+    np.random.seed(42)
+    n = 35000
+    X = pd.DataFrame({f"f{i}": np.random.randn(n) for i in range(20)})
+    y = pd.Series(np.random.randint(0, 2, n))
+    feature_cols = list(X.columns)
+
+    captured_max_eval_idx = []
+
+    class CapturingModel:
+        """Wraps XGBClassifier to capture max eval index."""
+        def __init__(self, **kwargs):
+            from xgboost import XGBClassifier
+            self._model = XGBClassifier(**kwargs)
+
+        def fit(self, X_train, y_train, eval_set=None, **kwargs):
+            if eval_set:
+                for X_eval, _ in eval_set:
+                    captured_max_eval_idx.append(X_eval.index.max())
+            return self._model.fit(X_train, y_train, eval_set=eval_set, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._model, name)
+
+    with patch("train.XGBClassifier", CapturingModel):
+        select_features(X, y, feature_cols)
+
+    first_test = config.MIN_TRAIN_BARS + config.VAL_BARS
+    max_idx = max(captured_max_eval_idx)
+    # Last eval index must be < first_test - H - 1
+    # so its TIME-exit label reads at most open_arr[first_test - 1] (safe)
+    assert max_idx < first_test - config.H - 1, (
+        f"Feature selection eval data reaches index {max_idx}, "
+        f"must be < {first_test - config.H - 1} to prevent TIME exit parity into test"
     )
 
 
@@ -214,7 +251,8 @@ def test_btc_merge_uses_merge_asof():
 # ── Bug 9: diagnose.py Missing Embargo ──
 
 def test_diagnose_passes_embargo_to_build_rolling_predictions():
-    """diagnose.py must pass embargo=config.H to build_rolling_predictions."""
+    """diagnose.py must pass embargo=config.H + 1 to build_rolling_predictions,
+    and the test-period slicing must also include the embargo."""
     root = os.path.dirname(os.path.dirname(__file__))
     diagnose_path = os.path.join(root, "diagnose.py")
     with open(diagnose_path) as f:
@@ -232,10 +270,31 @@ def test_diagnose_passes_embargo_to_build_rolling_predictions():
                 context += lines[j]
                 j += 1
             assert "embargo" in context, \
-                f"diagnose.py:{i} calls build_rolling_predictions without embargo=config.H"
+                f"diagnose.py:{i} calls build_rolling_predictions without embargo"
             break
     else:
         pytest.fail("diagnose.py does not call build_rolling_predictions")
+
+    # Test-period slicing must use embargo=H+1 (matching purge's H+1 gap)
+    assert "first_cutoff + config.H + 1" in content, (
+        "diagnose.py test-period slicing must use first_cutoff + config.H + 1 "
+        "to match purge's H+1 gap for TIME exit overlap prevention"
+    )
+
+
+def test_embargo_H_plus_1_everywhere():
+    """All callers of build_rolling_predictions must use embargo=config.H + 1."""
+    root = os.path.dirname(os.path.dirname(__file__))
+    for filename in ("backtest.py", "backtest_portfolio.py", "diagnose.py", "benchmark.py"):
+        filepath = os.path.join(root, filename)
+        with open(filepath) as f:
+            content = f.read()
+        assert "embargo=config.H + 1" in content, (
+            f"{filename} must use embargo=config.H + 1 (not config.H)"
+        )
+        assert "first_cutoff + config.H + 1" in content, (
+            f"{filename} must use first_cutoff + config.H + 1 for test_start"
+        )
 
 
 # ── Bug 11: State File in Git ──

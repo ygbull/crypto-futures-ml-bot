@@ -1,3 +1,4 @@
+import os
 import numpy as np
 import pandas as pd
 import pandas_ta as ta
@@ -151,10 +152,10 @@ def add_features(
     _cumvol = d["volume"].rolling(96 * M, min_periods=1).sum()
     _cum_pv = (d["close"] * d["volume"]).rolling(96 * M, min_periods=1).sum()
     _vwap = _cum_pv / _cumvol.replace(0, np.nan)
-    d["vwap_deviation"] = ((d["close"] - _vwap) / d["atr14"]).fillna(0.0)
+    d["vwap_deviation"] = ((d["close"] - _vwap) / d["atr14"].replace(0, np.nan)).fillna(0.0)
 
     # --- Regime ---
-    d["trendiness"] = d["ema20_50"].abs() / d["atr14"]
+    d["trendiness"] = (d["ema20_50"].abs() / d["atr14"].replace(0, np.nan)).fillna(0.0)
 
     vol96 = d["r1_vol_96"]
     win = 192 * M
@@ -168,8 +169,8 @@ def add_features(
             lambda x: np.sum(x <= x[-1]) / len(x), raw=True
         )
 
-    d["ema20_50_atr"] = d["ema20_50"] / d["atr14"]
-    d["px_ema50_atr"] = (d["close"] - d["ema50"]) / d["atr14"]
+    d["ema20_50_atr"] = (d["ema20_50"] / d["atr14"].replace(0, np.nan)).fillna(0.0)
+    d["px_ema50_atr"] = ((d["close"] - d["ema50"]) / d["atr14"].replace(0, np.nan)).fillna(0.0)
 
     # Base feature list
     feature_cols = [
@@ -368,7 +369,7 @@ def add_features(
 
         d["rel_r1"] = d["r1"] - d["btc_r1"]
         d["corr_btc_30"] = d["r1"].rolling(30 * M).corr(d["btc_r1"])
-        d["beta_btc_30"] = d["r1"].rolling(30 * M).cov(d["btc_r1"]) / d["btc_r1"].rolling(30 * M).var()
+        d["beta_btc_30"] = (d["r1"].rolling(30 * M).cov(d["btc_r1"]) / d["btc_r1"].rolling(30 * M).var().replace(0, np.nan)).fillna(0.0)
         coin_vol_chg = d["volume"] / d["volume"].shift(1).replace(0, np.nan)
         btc_vol_chg = d["btc_volume"] / d["btc_volume"].shift(1).replace(0, np.nan)
         d["vol_divergence"] = coin_vol_chg - btc_vol_chg
@@ -584,5 +585,18 @@ def add_features(
 
     d = d.replace([np.inf, -np.inf], np.nan)
     d = d.dropna(subset=feature_cols).reset_index(drop=True)
+
+    # Validate no mid-series temporal gaps (Bug #3 safety net)
+    if len(d) > 1 and "timestamp" in d.columns:
+        expected_delta = pd.Timedelta(minutes=config.BAR_MINUTES)
+        gaps = d["timestamp"].diff().dropna()
+        n_gaps = int((gaps > expected_delta * 1.5).sum())
+        if n_gaps > 0:
+            import logging as _logging
+            _msg = (f"features: {n_gaps} temporal gaps detected after dropna — "
+                    f"labels would be corrupted. Check for mid-series inf/NaN.")
+            if os.getenv("STRICT_TEMPORAL_CHECK", "1") == "1":
+                raise ValueError(_msg)
+            _logging.getLogger("features").warning(_msg)
 
     return d, feature_cols

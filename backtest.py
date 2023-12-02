@@ -328,7 +328,7 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
     if isinstance(saved, dict) and "models_list" in saved:
         # Rolling: walk-forward predictions
         models_list = saved["models_list"]
-        prob, base_rates = build_rolling_predictions(ds, models_list, saved_feature_cols, embargo=config.H)
+        prob, base_rates = build_rolling_predictions(ds, models_list, saved_feature_cols, embargo=config.H + 1)
     elif isinstance(saved, dict) and "model" in saved:
         # Static single model
         model = saved["model"]
@@ -343,7 +343,7 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
     # Walk-forward: test from first model's cutoff + H embargo
     if isinstance(saved, dict) and "models_list" in saved:
         first_cutoff = min(m["cutoff_idx"] for m in saved["models_list"])
-        test_start = first_cutoff + config.H
+        test_start = first_cutoff + config.H + 1
     else:
         test_start = int(len(ds) * (1.0 - config.TEST_FRAC - config.VAL_FRAC))
 

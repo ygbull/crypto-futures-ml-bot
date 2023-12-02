@@ -250,3 +250,25 @@ def test_predict_ensemble_handles_nan_model_output():
     assert result.shape == (3,)
     # Values in valid range
     assert np.all((result >= 0) & (result <= 1))
+
+
+# ── A1: Model failure must return NaN, not 0.5 ──
+
+def test_predict_ensemble_single_all_fail_returns_nan():
+    """A1: All-model failure must return NaN, not 0.5."""
+    class FailModel:
+        def predict_proba(self, X):
+            raise RuntimeError("model crashed")
+    models = {"xgb": FailModel(), "lgbm": FailModel(), "catboost": FailModel()}
+    p = predict_ensemble_single(models, np.zeros((1, 3)))
+    assert np.isnan(p), f"Expected NaN, got {p}"
+
+
+def test_predict_ensemble_single_all_nan_returns_nan():
+    """A1: All-NaN predictions must return NaN, not 0.5."""
+    class NaNModel:
+        def predict_proba(self, X):
+            return np.array([[0.5, float("nan")]])
+    models = {"xgb": NaNModel(), "lgbm": NaNModel()}
+    p = predict_ensemble_single(models, np.zeros((1, 3)))
+    assert np.isnan(p), f"Expected NaN, got {p}"

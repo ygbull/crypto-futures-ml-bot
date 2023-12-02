@@ -185,7 +185,7 @@ def get_bucket(symbol):
 
 # ===== Live-only =====
 LIVE_SIZING_MODE = os.getenv("SIZING_MODE", "fractional")  # "fractional", "kelly", or "fixed"
-FRAC_PER_TRADE = 0.02           # 2% of equity per trade (fractional mode)
+FRAC_PER_TRADE = float(os.getenv("FRAC_PER_TRADE", "0.02"))  # % of equity per trade (fractional mode)
 # Live OHLCV fetch limit: must cover longest non-excluded feature window
 # dxy_roc = pct_change(96 * BAR_MULT * 5) = 1920 bars, need 1921 + warmup margin
 LIVE_OHLCV_LIMIT = 2500

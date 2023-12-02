@@ -12,6 +12,7 @@ from data import AsyncExecutor
 from features import add_features
 from labels import add_trend_aligned_labels
 from backtest import build_rolling_predictions, backtest_bidirectional_quant
+from trade_sim import simulate_trade, REASON_MAP
 from utils import symbol_to_filename
 
 
@@ -200,6 +201,16 @@ def diagnose_yearly_breakdown(ds, prob, base_rates):
     base_bet = config.BASE_BET
     slippage_series = config.SLIPPAGE_ALPHA * (ds["atr14"] / ds["close"])
 
+    # Pre-extract numpy arrays (matching backtest.py pattern)
+    close_arr = ds["close"].values
+    open_arr = ds["open"].values
+    high_arr = ds["high"].values
+    low_arr = ds["low"].values
+    atr_arr = ds["atr14"].values
+    slippage_arr = slippage_series.values
+    vol_regime_arr = ds["vol_regime_pct"].values if "vol_regime_pct" in ds.columns else np.full(n, 0.5)
+    vol_regime_arr = np.where(np.isnan(vol_regime_arr), 0.5, vol_regime_arr)
+
     i = 0
     while i < n - (1 + config.H):
         if cooldown > 0:
@@ -236,8 +247,13 @@ def diagnose_yearly_breakdown(ds, prob, base_rates):
             bet_amt = min(base_bet * scale, equity)
 
             entry_i = i + 1
-            entry_price = float(ds.loc[entry_i, "open"])
-            entry_atr = float(ds.loc[i, "atr14"])
+            entry_raw = float(open_arr[entry_i])
+            entry_atr = float(atr_arr[i])
+            entry_slip = float(slippage_arr[entry_i])
+            if direction == 1:
+                entry_price = entry_raw * (1.0 + entry_slip)
+            else:
+                entry_price = entry_raw * (1.0 - entry_slip)
 
             sl_mult = config.SL_MULT
             tp_mult = config.TP_MULT
@@ -249,41 +265,27 @@ def diagnose_yearly_breakdown(ds, prob, base_rates):
                 sl_price = entry_price + (entry_atr * sl_mult)
                 tp_price = entry_price - (entry_atr * tp_mult)
 
-            exit_price = 0.0
-            exit_reason = ""
-            exit_i = -1
-
-            for bars_held in range(config.H):
-                curr_idx = entry_i + bars_held
-                if curr_idx >= n:
-                    break
-                c_row = ds.iloc[curr_idx]
-                c_low, c_high, c_close = float(c_row["low"]), float(c_row["high"]), float(c_row["close"])
-
-                if direction == 1:
-                    if c_low <= sl_price:
-                        exit_price, exit_i, exit_reason = sl_price, curr_idx, "SL"; break
-                    elif c_high >= tp_price:
-                        exit_price, exit_i, exit_reason = tp_price, curr_idx, "TP"; break
-                else:
-                    if c_high >= sl_price:
-                        exit_price, exit_i, exit_reason = sl_price, curr_idx, "SL"; break
-                    elif c_low <= tp_price:
-                        exit_price, exit_i, exit_reason = tp_price, curr_idx, "TP"; break
-
-                if bars_held >= config.TIME_LIMIT_EARLY:
-                    float_r = (c_close / entry_price - 1.0) if direction == 1 else (entry_price - c_close) / entry_price
-                    if float_r < config.STALE_THRESHOLD:
-                        exit_price, exit_i, exit_reason = c_close, curr_idx, "STALE"; break
-
-            if exit_reason == "":
+            # Use shared simulate_trade (consistent SL gap-through, vol-scaled STALE)
+            exit_price_sim, exit_i_sim, reason_code, _mae = simulate_trade(
+                high_arr, low_arr, close_arr, vol_regime_arr,
+                entry_i, config.H, n, direction, entry_price,
+                sl_price, tp_price, config.TIME_LIMIT_EARLY,
+                config.STALE_THRESHOLD, config.STALE_VOL_SENSITIVITY,
+            )
+            if reason_code == 0:  # TIME
                 exit_i = entry_i + config.H
                 if exit_i < n:
-                    exit_price, exit_reason = float(ds.loc[exit_i, "open"]), "TIME"
+                    exit_price = float(open_arr[exit_i])
+                    exit_reason = "TIME"
                 else:
-                    exit_price, exit_reason = float(ds.iloc[-1]["close"]), "FORCE"
+                    exit_price = float(close_arr[-1])
+                    exit_reason = "FORCE"
+            else:
+                exit_price = float(exit_price_sim)
+                exit_i = int(exit_i_sim)
+                exit_reason = REASON_MAP[reason_code]
 
-            s_eff = float(slippage_series.iloc[exit_i]) if (exit_i < n and exit_reason != "TP") else 0.0
+            s_eff = 0.0 if exit_reason == "SL" else (float(slippage_arr[exit_i]) if exit_i < n else 0.0)
             cost_exit = config.FEE_EXIT  # all exits use taker fee (live uses market orders)
 
             gross_r = (exit_price / entry_price - 1.0) if direction == 1 else (entry_price - exit_price) / entry_price
@@ -358,13 +360,14 @@ async def main():
     saved_feature_cols = saved.get("feature_cols", feature_cols)
     models_list = saved["models_list"]
 
-    prob, base_rates = build_rolling_predictions(ds, models_list, saved_feature_cols, embargo=config.H)
+    prob, base_rates = build_rolling_predictions(ds, models_list, saved_feature_cols, embargo=config.H + 1)
 
-    # Slice to test period
+    # Slice to test period (embargo: match backtest.py — H+1 for TIME exit overlap prevention)
     first_cutoff = min(m["cutoff_idx"] for m in models_list)
-    test_prob = prob[first_cutoff:]
-    test_br = base_rates[first_cutoff:]
-    test_ds = ds.iloc[first_cutoff:].reset_index(drop=True)
+    test_start = first_cutoff + config.H + 1
+    test_prob = prob[test_start:]
+    test_br = base_rates[test_start:]
+    test_ds = ds.iloc[test_start:].reset_index(drop=True)
 
     print(f"\nTest period: {len(test_ds)} bars ({len(test_ds)*0.25/24/365:.1f} years)")
     print(f"Prob range: [{test_prob.min():.3f}, {test_prob.max():.3f}]")

@@ -52,10 +52,10 @@ async def main():
 
             saved_feature_cols = saved.get("feature_cols", feature_cols)
             models_list = saved["models_list"]
-            prob, base_rates = build_rolling_predictions(ds, models_list, saved_feature_cols, embargo=config.H)
+            prob, base_rates = build_rolling_predictions(ds, models_list, saved_feature_cols, embargo=config.H + 1)
 
             first_cutoff = min(m["cutoff_idx"] for m in models_list)
-            test_start = first_cutoff + config.H
+            test_start = first_cutoff + config.H + 1
             test_ds = ds.iloc[test_start:].reset_index(drop=True)
             test_prob = prob[test_start:]
             test_br = base_rates[test_start:]

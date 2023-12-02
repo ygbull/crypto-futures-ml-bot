@@ -5,10 +5,8 @@ services:
     restart: unless-stopped
     env_file:
       - .env.production
-    environment:
-      - PREDICT_MODELS=lgbm
-    mem_limit: "2g"
-    memswap_limit: "2g"
+    mem_limit: "3g"
+    memswap_limit: "3g"
     cpus: 1.5
     volumes:
       - ./models:/app/models:ro

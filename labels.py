@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 
+import config as _cfg
 from trade_sim import simulate_trade, REASON_MAP
 
 
@@ -15,6 +16,8 @@ def add_trend_aligned_labels(
         time_limit_early: int = 0,
         stale_threshold: float = -0.003,
         stale_vol_sensitivity: float = 0.0,
+        enable_shorts: bool = None,
+        use_ema_filter: bool = None,
 ) -> pd.DataFrame:
     """
     Advanced Bi-Directional Labeling:
@@ -23,6 +26,11 @@ def add_trend_aligned_labels(
 
     y = 1 if the Trend-Aligned trade hits TP before SL.
     """
+    if enable_shorts is None:
+        enable_shorts = _cfg.ENABLE_SHORTS
+    if use_ema_filter is None:
+        use_ema_filter = _cfg.USE_EMA_FILTER
+
     d = df_feat.copy()
     n = len(d)
 
@@ -52,10 +60,13 @@ def add_trend_aligned_labels(
         ema_val = ema_arr[decision_idx]
         price_val = close_arr[decision_idx]
 
-        if np.isnan(ema_val):
-            direction = 1  # Default Long
+        if enable_shorts and use_ema_filter:
+            if np.isnan(ema_val):
+                direction = 1
+            else:
+                direction = -1 if price_val < ema_val else 1
         else:
-            direction = 1 if price_val > ema_val else -1
+            direction = 1
 
         directions[i] = direction
 

@@ -24,7 +24,7 @@ PREPARED_DIR = config.PREPARED_DIR
 
 
 def purge_and_embargo(train_idx: np.ndarray, val_start: int, H: int):
-    purge_cut = max(0, val_start - H)
+    purge_cut = max(0, val_start - H - 1)  # H+1 for TIME exit's +1 bar
     return train_idx[train_idx < purge_cut]
 
 
@@ -333,9 +333,9 @@ def select_features(X, y, feature_cols):
     ONLY uses data before the first rolling test point to avoid timing bias.
     """
     first_test = config.MIN_TRAIN_BARS + config.VAL_BARS
-    safe_end = first_test - config.H
+    safe_end = first_test - config.H - 1  # H+1 for TIME exit's +1 bar
     sel_train_end = int(safe_end * 0.7)
-    sel_val_start = min(sel_train_end + config.H, safe_end)  # purge gap
+    sel_val_start = min(sel_train_end + config.H + 1, safe_end)  # purge gap (H+1 for TIME exit)
     sel_val_end = safe_end
 
     X_sel = X.iloc[:safe_end]

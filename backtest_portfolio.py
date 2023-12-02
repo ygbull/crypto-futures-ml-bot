@@ -537,11 +537,11 @@ def main():
         saved_feature_cols = saved.get("feature_cols", meta["feature_cols"])
         models_list = saved["models_list"]
         prob, base_rates = build_rolling_predictions(
-            ds, models_list, saved_feature_cols, embargo=config.H
+            ds, models_list, saved_feature_cols, embargo=config.H + 1
         )
 
         first_cutoff = min(m["cutoff_idx"] for m in models_list)
-        test_start = first_cutoff + config.H
+        test_start = first_cutoff + config.H + 1
 
         # Keep BTC ds for regime classification of other symbols
         if symbol == "BTC/USDT":

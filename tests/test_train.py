@@ -12,9 +12,9 @@ def test_purge_removes_bars_near_val():
     H = 10
     val_start = 80
     result = purge_and_embargo(train_idx, val_start, H)
-    # Should remove bars from val_start-H to end
-    assert result.max() < val_start - H
-    assert len(result) == val_start - H
+    # Should remove H+1 bars (accounts for TIME exit's +1 bar beyond horizon)
+    assert result.max() < val_start - H - 1
+    assert len(result) == val_start - H - 1
 
 
 def test_purge_with_zero_val_start():
@@ -26,9 +26,9 @@ def test_purge_with_zero_val_start():
 def test_purge_preserves_early_data():
     train_idx = np.arange(1000)
     result = purge_and_embargo(train_idx, val_start=900, H=48)
-    assert len(result) == 900 - 48
+    assert len(result) == 900 - 48 - 1
     assert result[0] == 0
-    assert result[-1] == 900 - 48 - 1
+    assert result[-1] == 900 - 48 - 2
 
 
 def test_select_features_reduces_count():

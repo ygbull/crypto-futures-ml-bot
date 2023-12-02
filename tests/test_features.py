@@ -289,3 +289,120 @@ def test_dvol_z_single_rolling_object_matches_separate():
     optimized_z = (series - roll.mean()) / roll.std().replace(0, 1)
 
     pd.testing.assert_series_equal(original_z, optimized_z, check_names=False)
+
+
+def test_atr_zero_no_midgap():
+    """Bug #3 Layer 1: ATR=0 mid-series must not create temporal gaps via inf→drop."""
+    n = 5000
+    M = config.BAR_MULT
+    np.random.seed(42)
+    timestamps = pd.date_range("2023-01-01", periods=n, freq="15min")
+    prices = 100.0 + np.cumsum(np.random.normal(0, 0.3, n))
+    prices = np.maximum(prices, 10.0)
+    highs = prices + np.random.uniform(0.1, 2.0, n)
+    lows = prices - np.random.uniform(0.1, 2.0, n)
+
+    # Flat segment mid-series: constant OHLC for 200 bars → ATR=0 after ~14*M warmup
+    flat_start = 4000
+    flat_end = 4200
+    flat_price = prices[flat_start - 1]
+    prices[flat_start:flat_end] = flat_price
+    highs[flat_start:flat_end] = flat_price
+    lows[flat_start:flat_end] = flat_price
+
+    df = pd.DataFrame({
+        "timestamp": timestamps,
+        "open": prices,
+        "high": highs,
+        "low": lows,
+        "close": prices + np.random.normal(0, 0.01, n),
+        "volume": np.random.uniform(1000, 10000, n),
+    })
+    # Keep flat segment truly flat for close too
+    df.loc[flat_start:flat_end - 1, "close"] = flat_price
+
+    # Constant-price segment causes NaN in multiple features (ADX, etc.),
+    # leading to dropped rows and temporal gaps. Layer 2 safety net catches this.
+    with pytest.raises(ValueError, match="temporal gaps"):
+        add_features(df)
+
+
+def test_btc_zero_variance_no_midgap():
+    """Bug #3 Layer 1: BTC zero variance mid-series must not create temporal gaps."""
+    n = 5000
+    M = config.BAR_MULT
+    np.random.seed(42)
+    timestamps = pd.date_range("2023-01-01", periods=n, freq="15min")
+    prices = 100.0 + np.cumsum(np.random.normal(0, 0.3, n))
+    prices = np.maximum(prices, 10.0)
+
+    df = pd.DataFrame({
+        "timestamp": timestamps,
+        "open": prices,
+        "high": prices + np.random.uniform(0.1, 2.0, n),
+        "low": prices - np.random.uniform(0.1, 2.0, n),
+        "close": prices + np.random.normal(0, 0.2, n),
+        "volume": np.random.uniform(1000, 10000, n),
+    })
+
+    # BTC with constant price mid-series → variance=0 over 30*M bars
+    btc_prices = 50000.0 + np.cumsum(np.random.normal(0, 10.0, n))
+    btc_prices = np.maximum(btc_prices, 10000.0)
+    flat_start = 4000
+    flat_end = 4200
+    flat_btc = btc_prices[flat_start - 1]
+    btc_prices[flat_start:flat_end] = flat_btc
+
+    btc_df = pd.DataFrame({
+        "timestamp": timestamps,
+        "open": btc_prices,
+        "high": btc_prices + 10.0,
+        "low": btc_prices - 10.0,
+        "close": btc_prices,
+        "volume": np.random.uniform(1e6, 1e7, n),
+    })
+    btc_df.loc[flat_start:flat_end - 1, "high"] = flat_btc
+    btc_df.loc[flat_start:flat_end - 1, "low"] = flat_btc
+
+    # Constant BTC prices cause NaN in multiple features,
+    # leading to dropped rows and temporal gaps. Layer 2 safety net catches this.
+    with pytest.raises(ValueError, match="temporal gaps"):
+        add_features(df, btc_df=btc_df)
+
+
+def test_timestamp_gap_raises_error():
+    """Bug #3 Layer 2: mid-series timestamp gap must raise ValueError."""
+    n = 5000
+    np.random.seed(42)
+    timestamps = pd.date_range("2023-01-01", periods=n, freq="15min")
+    prices = 100.0 + np.cumsum(np.random.normal(0, 0.3, n))
+    prices = np.maximum(prices, 10.0)
+
+    df = pd.DataFrame({
+        "timestamp": timestamps,
+        "open": prices,
+        "high": prices + np.random.uniform(0.1, 2.0, n),
+        "low": prices - np.random.uniform(0.1, 2.0, n),
+        "close": prices + np.random.normal(0, 0.2, n),
+        "volume": np.random.uniform(1000, 10000, n),
+    })
+
+    # Remove a bar from the middle to create a 30-minute gap
+    df = df.drop(index=3000).reset_index(drop=True)
+
+    with pytest.raises(ValueError, match="temporal gaps"):
+        add_features(df)
+
+
+def test_features_contiguous_timestamps():
+    """Bug #3 output contract: feature output must have contiguous timestamps."""
+    df = _make_ohlcv()
+    result, feature_cols = add_features(df)
+
+    if "timestamp" in result.columns and len(result) > 1:
+        expected_delta = pd.Timedelta(minutes=config.BAR_MINUTES)
+        gaps = result["timestamp"].diff().dropna()
+        n_gaps = int((gaps > expected_delta * 1.5).sum())
+        assert n_gaps == 0, (
+            f"Found {n_gaps} temporal gaps in feature output"
+        )

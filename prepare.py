@@ -133,6 +133,8 @@ def prepare_symbol(symbol, data, btc_df, macro_df,
         config.SLIPPAGE_ALPHA, config.SL_MULT, config.TP_MULT,
         config.TIME_LIMIT_EARLY, config.STALE_THRESHOLD,
         config.STALE_VOL_SENSITIVITY,
+        enable_shorts=config.ENABLE_SHORTS,
+        use_ema_filter=config.USE_EMA_FILTER,
     )
 
     if len(ds) < config.MIN_TRAIN_ROWS:

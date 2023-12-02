@@ -222,7 +222,7 @@ def predict_ensemble_single(models_dict, X_row, feature_cols_dict=None,
             continue
 
     if not probs:
-        return 0.5
+        return np.nan
 
     # Use validation CDFs for rank-equivalent prediction (matches batch rank_average)
     if val_cdfs:

@@ -68,6 +68,16 @@ def test_labels_direction_uses_ema():
     assert (result["trade_dir"] == -1).all()
 
 
+def test_labels_direction_at_ema_equality():
+    """When close == EMA200 exactly, direction should be LONG (1),
+    matching backtest.py, backtest_portfolio.py, and live_bot.py."""
+    df = _make_ohlcv(500, start_price=100.0)
+    df["ema200"] = df["close"]  # force exact equality
+    result = add_trend_aligned_labels(df, 12, 0.0005, 0.0005, 0.05, 2.0, 3.0)
+    assert (result["trade_dir"] == 1).all(), \
+        "close == ema boundary must assign LONG (1), consistent with backtest/live"
+
+
 def test_labels_no_nan_in_y():
     df = _make_ohlcv(500)
     result = add_trend_aligned_labels(df, 12, 0.0005, 0.0005, 0.05, 2.0, 3.0)
@@ -97,7 +107,7 @@ def test_sl_exit_no_double_slippage():
     """Bug 8: For SL exits, gap-through fill already models slippage.
     s_eff must be 0 for SL exits to avoid double-counting.
     Verify in labels.py, backtest.py, and backtest_portfolio.py."""
-    files_to_check = ['labels.py', 'backtest.py', 'backtest_portfolio.py']
+    files_to_check = ['labels.py', 'backtest.py', 'backtest_portfolio.py', 'diagnose.py']
 
     for fname in files_to_check:
         fpath = os.path.join(os.path.dirname(__file__), '..', fname)
@@ -255,3 +265,39 @@ def test_labels_output_unchanged_after_trade_sim_integration():
     )
     y_hash2 = hashlib.sha256(result2["y"].values.tobytes()).hexdigest()
     assert y_hash == y_hash2, "Labels must be deterministic"
+
+
+# ── A4: Labels must respect ENABLE_SHORTS / USE_EMA_FILTER config flags ──
+
+def test_labels_respects_enable_shorts_flag():
+    """A4: With enable_shorts=False, all labels must be long (direction=1)."""
+    df = _make_ohlcv(500, start_price=100.0)
+    df["ema200"] = 200.0  # price << EMA -> would be short if enabled
+    df["vol_regime_pct"] = 0.5
+    result = add_trend_aligned_labels(
+        df, 12, 0.0005, 0.0005, 0.05, 2.0, 3.0,
+        enable_shorts=False, use_ema_filter=True,
+    )
+    assert (result["trade_dir"] == 1).all()
+
+
+def test_labels_respects_use_ema_filter_flag():
+    """A4: With use_ema_filter=False, all labels must be long."""
+    df = _make_ohlcv(500, start_price=100.0)
+    df["ema200"] = 200.0
+    df["vol_regime_pct"] = 0.5
+    result = add_trend_aligned_labels(
+        df, 12, 0.0005, 0.0005, 0.05, 2.0, 3.0,
+        enable_shorts=True, use_ema_filter=False,
+    )
+    assert (result["trade_dir"] == 1).all()
+
+
+def test_labels_backward_compatible_defaults():
+    """A4: Defaults (None) must read from config and preserve current behavior."""
+    df = _make_ohlcv(500, start_price=100.0)
+    df["ema200"] = 200.0
+    df["vol_regime_pct"] = 0.5
+    result = add_trend_aligned_labels(df, 12, 0.0005, 0.0005, 0.05, 2.0, 3.0)
+    # config.ENABLE_SHORTS=True, config.USE_EMA_FILTER=True -> shorts enabled
+    assert (result["trade_dir"] == -1).all()

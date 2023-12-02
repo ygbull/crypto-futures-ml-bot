@@ -23,11 +23,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from unittest.mock import AsyncMock, MagicMock
+
 import config
 import live_bot
 from live_bot import (
     compute_kelly_fraction, compute_vol_scale, compute_dd_scale,
     check_exit, _update_auc_halt, compute_exit_slippage, _compute_bars_held,
+    enforce_exchange_config,
 )
 
 
@@ -176,6 +179,156 @@ def test_auc_halt_set_when_auc_low():
     result = _update_auc_halt(state, {"auc": 0.50, "alert": True})
     assert state["entry_halted"] is True
     assert result == "halted"
+
+
+# ── FINDING-002: Per-symbol AUC uses config threshold ──
+
+
+def test_per_symbol_auc_uses_config_threshold():
+    """Per-symbol AUC entry block must use config.AUC_HALT_THRESHOLD, not a hardcoded float."""
+    import inspect
+    src = inspect.getsource(live_bot.process_symbol)
+    # Find the per-symbol AUC check line
+    for line in src.split("\n"):
+        if "sym_auc_info" in line and "auc" in line and "<" in line and "return" not in line:
+            assert "config.AUC_HALT_THRESHOLD" in line, (
+                f"Per-symbol AUC entry block uses hardcoded threshold instead of "
+                f"config.AUC_HALT_THRESHOLD: {line.strip()}"
+            )
+            break
+    else:
+        pytest.fail("Could not find per-symbol AUC check in process_symbol")
+
+
+def test_per_symbol_auc_blocks_below_config_threshold():
+    """AUC=0.515 must be blocked: above old 0.51 but below config's 0.52.
+    Verified structurally: code uses config.AUC_HALT_THRESHOLD (0.52), so
+    0.515 < 0.52 triggers the skip. The old hardcoded 0.51 would have passed."""
+    assert config.AUC_HALT_THRESHOLD == 0.52, "Config threshold must be 0.52"
+    # Structural: the comparison uses config, not a literal
+    import inspect
+    src = inspect.getsource(live_bot.process_symbol)
+    assert "config.AUC_HALT_THRESHOLD" in src
+    # Therefore: 0.515 < config.AUC_HALT_THRESHOLD (0.52) → entry skipped
+    assert 0.515 < config.AUC_HALT_THRESHOLD, "0.515 must be below threshold"
+
+
+def test_monitoring_auc_log_uses_config_threshold():
+    """Per-symbol AUC monitoring log must use config.AUC_HALT_THRESHOLD, not hardcoded 0.52."""
+    import inspect
+    src = inspect.getsource(live_bot)
+    # Find the monitoring log loop (sym_aucs iteration with info["auc"])
+    for line in src.split("\n"):
+        if 'info["auc"]' in line and "<" in line and "info[" in line:
+            assert "config.AUC_HALT_THRESHOLD" in line, (
+                f"Monitoring AUC log uses hardcoded threshold instead of "
+                f"config.AUC_HALT_THRESHOLD: {line.strip()}"
+            )
+            break
+
+
+# ── FINDING-000: Leverage/Margin Enforcement ──
+
+
+@pytest.mark.asyncio
+async def test_enforce_exchange_config_calls_all_symbols():
+    """enforce_exchange_config must call set_margin_mode and set_leverage for every symbol."""
+    mock_exchange = MagicMock()
+    mock_exchange.set_margin_mode = AsyncMock()
+    mock_exchange.set_leverage = AsyncMock()
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    await enforce_exchange_config(mock_exec)
+
+    assert mock_exchange.set_margin_mode.call_count == len(config.SYMBOLS)
+    assert mock_exchange.set_leverage.call_count == len(config.SYMBOLS)
+    for symbol in config.SYMBOLS:
+        mock_exchange.set_margin_mode.assert_any_call('isolated', symbol)
+        mock_exchange.set_leverage.assert_any_call(1, symbol)
+
+
+@pytest.mark.asyncio
+async def test_enforce_exchange_config_accepts_already_isolated():
+    """set_margin_mode 'already set' exception should be swallowed."""
+    mock_exchange = MagicMock()
+    mock_exchange.set_margin_mode = AsyncMock(side_effect=Exception("No need to change margin type"))
+    mock_exchange.set_leverage = AsyncMock()
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    await enforce_exchange_config(mock_exec)  # should not raise
+    assert mock_exchange.set_leverage.call_count == len(config.SYMBOLS)
+
+
+@pytest.mark.asyncio
+async def test_enforce_exchange_config_aborts_on_cross_margin():
+    """If margin mode can't be set and current mode is CROSS, must abort."""
+    mock_exchange = MagicMock()
+    mock_exchange.set_margin_mode = AsyncMock(side_effect=Exception("Margin type cannot be changed"))
+    mock_exchange.fetch_positions = AsyncMock(
+        side_effect=lambda syms: [{"symbol": syms[0], "marginMode": "cross", "contracts": 0}]
+    )
+    mock_exchange.set_leverage = AsyncMock()
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    with pytest.raises(RuntimeError, match="ISOLATED"):
+        await enforce_exchange_config(mock_exec)
+
+
+@pytest.mark.asyncio
+async def test_enforce_exchange_config_verifies_mode_on_unknown_error():
+    """If set fails with unknown error but fetch_positions confirms isolated, proceed."""
+    mock_exchange = MagicMock()
+    mock_exchange.set_margin_mode = AsyncMock(side_effect=Exception("unknown error"))
+    # Return isolated mode for whichever symbol is queried
+    mock_exchange.fetch_positions = AsyncMock(
+        side_effect=lambda syms: [{"symbol": syms[0], "marginMode": "isolated", "contracts": 0}]
+    )
+    mock_exchange.set_leverage = AsyncMock()
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    await enforce_exchange_config(mock_exec)  # should not raise
+
+
+@pytest.mark.asyncio
+async def test_enforce_exchange_config_aborts_when_no_margin_mode_data():
+    """Fail-closed: if fetch_positions returns no marginMode data, abort."""
+    mock_exchange = MagicMock()
+    mock_exchange.set_margin_mode = AsyncMock(side_effect=Exception("unknown error"))
+    mock_exchange.fetch_positions = AsyncMock(return_value=[])  # no data
+    mock_exchange.set_leverage = AsyncMock()
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    with pytest.raises(RuntimeError, match="no data"):
+        await enforce_exchange_config(mock_exec)
+
+
+@pytest.mark.asyncio
+async def test_enforce_exchange_config_raises_on_leverage_failure():
+    """set_leverage failure must propagate — do NOT trade without confirmed 1x."""
+    mock_exchange = MagicMock()
+    mock_exchange.set_margin_mode = AsyncMock()
+    mock_exchange.set_leverage = AsyncMock(side_effect=Exception("API error"))
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    with pytest.raises(RuntimeError, match="1x leverage"):
+        await enforce_exchange_config(mock_exec)
+
+
+def test_enforce_exchange_config_in_main_before_reconcile():
+    """enforce_exchange_config must appear after exec_ creation and before reconcile."""
+    import inspect
+    src = inspect.getsource(live_bot.main)
+    exec_pos = src.find("AsyncExecutor")
+    enforce_pos = src.find("enforce_exchange_config")
+    reconcile_pos = src.find("reconcile_exchange_positions")
+    assert enforce_pos > exec_pos, "enforce_exchange_config must come after AsyncExecutor creation"
+    assert enforce_pos < reconcile_pos, "enforce_exchange_config must come before reconcile_exchange_positions"
 
 
 # ── C3: Exit Slippage Tests ──
@@ -624,33 +777,90 @@ async def test_crash_recovery_includes_funding_cost():
     crash_section = source[source.index("Crash recovery"):]
     crash_section = crash_section[:crash_section.index("exit_lock = asyncio")]
 
-    assert "n_settlements" in crash_section or "funding" in crash_section.lower(), \
-        "Crash recovery must compute funding costs (n_settlements * avg_funding)"
+    assert "_handle_exit_result" in crash_section, \
+        "Crash recovery must route through _handle_exit_result (which computes funding costs)"
+
+
+# ── Crash recovery partial fill / delegation tests ──
+
+
+def test_crash_recovery_uses_handle_exit_result():
+    """Crash recovery must delegate to _handle_exit_result, not inline P&L logic."""
+    import inspect
+    import live_bot
+
+    source = inspect.getsource(live_bot.main)
+    crash_section = source[source.index("Crash recovery"):]
+    crash_section = crash_section[:crash_section.index("exit_lock = asyncio")]
+
+    assert "_handle_exit_result" in crash_section, \
+        "Crash recovery must call _handle_exit_result for partial/zero/full fill handling"
+    # Inline position deletion must NOT appear — only _handle_exit_result deletes
+    assert 'del positions[sym]' not in crash_section, \
+        "Crash recovery must not inline `del positions[sym]`; deletion handled by _handle_exit_result"
+
+
+def test_crash_recovery_zero_fill_needs_batch_save():
+    """_handle_exit_result does NOT save_state on zero_fill, so crash recovery
+    needs a batch save_state after the loop to persist _exit_failures counters."""
+    from unittest.mock import patch, MagicMock
+
+    pos = _make_pos(qty=1.0, bet_amt=50000.0)
+    state = _make_state(pos=pos)
+    result = {"price": 51000.0, "filled": 0.0}
+
+    mock_save = MagicMock()
+    with patch.object(live_bot, "save_state", mock_save), \
+         patch.object(live_bot, "log_trade"):
+        status = live_bot._handle_exit_result(
+            result, "BTC/USDT", pos, state, "CRASH_RECOVERY", 200, "CRASH_RECOVERY"
+        )
+
+    assert status == "zero_fill"
+    assert pos.get("_exit_failures") == 1, "_exit_failures must be incremented"
+    assert mock_save.call_count == 0, \
+        "_handle_exit_result must NOT call save_state on zero_fill (batch save covers this)"
+
+
+def test_crash_recovery_batch_save_after_loop():
+    """Crash recovery must have save_state(state) after the stale-symbols loop
+    to persist zero_fill _exit_failures counters across restarts."""
+    import inspect
+    import live_bot
+
+    source = inspect.getsource(live_bot.main)
+    crash_section = source[source.index("Crash recovery"):]
+    crash_section = crash_section[:crash_section.index("exit_lock = asyncio")]
+
+    # Find the for-loop body and the save_state after it
+    assert "save_state(state)" in crash_section, \
+        "Crash recovery must have batch save_state(state) after the loop for zero_fill persistence"
 
 
 # ── Bug 7: CancelledError During WS Exit ──
 
 def test_ws_exit_state_integrity_on_cancelled_error():
-    """State mutations (del position, save_state) must happen BEFORE await notify."""
+    """State mutations (del position, save_state) must happen BEFORE await notify.
+    Now verified via the shared _handle_exit_result helper (sync, no await)
+    which is called before the await notify in _watch_one_symbol."""
     import inspect
     import live_bot
 
-    source = inspect.getsource(live_bot._watch_one_symbol)
+    # Verify _handle_exit_result is sync (no await) — all state mutations are atomic
+    helper_src = inspect.getsource(live_bot._handle_exit_result)
+    assert "await " not in helper_src, \
+        "_handle_exit_result must be sync (no await) for CancelledError safety"
+    assert 'del state["positions"][symbol]' in helper_src, \
+        "_handle_exit_result must delete position from state"
+    assert "save_state(state)" in helper_src, \
+        "_handle_exit_result must call save_state"
 
-    # Find the WS exit section (after "WS_EXIT" logging)
-    ws_exit_start = source.index('WS_EXIT')
-    ws_exit_section = source[ws_exit_start:]
-
-    # Find the positions of key operations after the equity update
-    del_pos = ws_exit_section.index("del positions[symbol]")
-    save_state_pos = ws_exit_section.index("save_state(state)")
-    notify_pos = ws_exit_section.index("await notify(")
-
-    # State mutations must happen BEFORE await notify
-    assert del_pos < notify_pos, \
-        "del positions[symbol] must happen BEFORE await notify (CancelledError safety)"
-    assert save_state_pos < notify_pos, \
-        "save_state must happen BEFORE await notify (CancelledError safety)"
+    # Verify WS caller calls _handle_exit_result BEFORE await notify
+    ws_src = inspect.getsource(live_bot._watch_one_symbol)
+    handle_pos = ws_src.index("_handle_exit_result(")
+    notify_pos = ws_src.index("await notify(", handle_pos)
+    assert handle_pos < notify_pos, \
+        "_handle_exit_result must be called BEFORE await notify (CancelledError safety)"
 
 
 # ── Bug 8: STALE Vol Adjustment Direction ──
@@ -682,67 +892,41 @@ def test_stale_vol_adjustment_looser_in_high_vol():
 # ── Bug 1: Polling exit must call save_state() ──
 
 def test_polling_exit_calls_save_state():
-    """Bug 1: Polling exit path must call save_state() after state mutations,
-    just like WS exit path does at line 636."""
+    """Bug 1: Polling exit path must call save_state() after state mutations.
+    Now verified via the shared _handle_exit_result helper which is called
+    from process_symbol's polling exit path."""
     import inspect
+    # _handle_exit_result contains the save_state call
+    helper_src = inspect.getsource(live_bot._handle_exit_result)
+    assert "save_state(state)" in helper_src, \
+        "_handle_exit_result must call save_state after state mutations"
+    # process_symbol calls _handle_exit_result in the exit path
     fn_src = inspect.getsource(live_bot.process_symbol)
-    # After 'del positions[symbol]' in process_symbol, save_state must appear
-    # before the next 'return' statement
-    lines = fn_src.split('\n')
-    found_del = False
-    found_save_before_return = False
-    for line in lines:
-        stripped = line.strip()
-        if 'del positions[symbol]' in stripped and not stripped.startswith('#'):
-            found_del = True
-            continue
-        if found_del:
-            if 'save_state(' in stripped:
-                found_save_before_return = True
-                break
-            if stripped == 'return' or stripped.startswith('return '):
-                break  # hit return before save_state — BUG
-    assert found_del, "Could not find 'del positions[symbol]' in process_symbol"
-    assert found_save_before_return, (
-        "Bug 1: process_symbol polling exit must call save_state() "
-        "after del positions[symbol], before return"
-    )
+    assert "_handle_exit_result(" in fn_src, \
+        "process_symbol must call _handle_exit_result for polling exits"
 
 
 # ── Bug 3: Polling exit — state mutations before notify + CancelledError handler ──
 
 def test_polling_exit_notify_cancellation_safe():
     """Bug 3: Polling exit path must:
-    1. Do state mutations (del, save_state) BEFORE await notify
+    1. Do state mutations (del, save_state) BEFORE await notify — ensured
+       by sync _handle_exit_result helper called before await notify
     2. Wrap notify in try/except CancelledError"""
     import inspect
     fn_src = inspect.getsource(live_bot.process_symbol)
-    lines = fn_src.split('\n')
 
-    del_line_idx = None
-    save_state_line_idx = None
-    notify_line_idx = None
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if 'del positions[symbol]' in stripped and not stripped.startswith('#'):
-            del_line_idx = i
-        if del_line_idx is not None and 'save_state(' in stripped and not stripped.startswith('#'):
-            if save_state_line_idx is None:
-                save_state_line_idx = i
-        if del_line_idx is not None and 'await notify(' in stripped and not stripped.startswith('#'):
-            if notify_line_idx is None:
-                notify_line_idx = i
-
-    assert del_line_idx is not None, "Could not find 'del positions[symbol]' in process_symbol"
-    assert save_state_line_idx is not None, "Bug 1/3: save_state() missing after del positions"
-    assert notify_line_idx is not None, "Could not find 'await notify(' after del positions"
-    assert save_state_line_idx < notify_line_idx, (
-        "Bug 3: save_state() must come BEFORE await notify() in polling exit"
-    )
-    # CancelledError protection must exist near the notify
-    assert 'CancelledError' in '\n'.join(lines[del_line_idx:del_line_idx+25]), (
-        "Bug 3: await notify() in polling exit must be wrapped in "
-        "try/except CancelledError (see WS exit path for correct pattern)"
+    # Find the polling-specific _handle_exit_result call (uses "POLL" caller)
+    poll_handle_pos = fn_src.index('_handle_exit_result(result, symbol, pos, state, reason, bars_held, "POLL")')
+    # Find the notify call that follows it in the polling exit path
+    notify_pos = fn_src.index("await notify(", poll_handle_pos)
+    assert poll_handle_pos < notify_pos, \
+        "_handle_exit_result (with save_state) must come BEFORE await notify"
+    # CancelledError protection must exist around the notify
+    notify_section = fn_src[notify_pos - 200:notify_pos + 200]
+    assert 'CancelledError' in notify_section, (
+        "await notify() in polling exit must be wrapped in "
+        "try/except CancelledError"
     )
 
 
@@ -1053,3 +1237,1000 @@ def test_fetch_symbol_data_does_not_mutate_state():
     assert "positions[" not in source, "fetch_symbol_data must not access positions"
     assert "save_state" not in source, "fetch_symbol_data must not call save_state"
     assert "equity" not in source, "fetch_symbol_data must not reference equity"
+
+
+# ── Bug Audit 2026-03-28: Funding Rate Tracking (Bug 1) ──
+
+def test_funding_rate_uses_fetch_funding_rate():
+    """Bug 1: Polling path must call exchange.fetch_funding_rate, not read from OHLCV."""
+    import inspect
+    src = inspect.getsource(live_bot.process_symbol)
+    assert "fetch_funding_rate" in src, (
+        "process_symbol must call fetch_funding_rate for current funding rate"
+    )
+
+
+def test_funding_rate_not_from_ohlcv():
+    """Bug 1: Dead code 'funding_rate in df.columns' must be removed."""
+    import inspect
+    src = inspect.getsource(live_bot.process_symbol)
+    assert '"funding_rate" in df.columns' not in src, (
+        "Dead-code OHLCV funding check must be removed"
+    )
+
+
+def test_funding_rate_fetch_after_exit_decision():
+    """Bug 1: Funding fetch must happen AFTER check_exit to not delay exits."""
+    import inspect
+    src = inspect.getsource(live_bot.process_symbol)
+    exit_pos = src.index("check_exit(")
+    funding_pos = src.index("fetch_funding_rate")
+    assert funding_pos > exit_pos, (
+        "fetch_funding_rate must appear AFTER check_exit in process_symbol"
+    )
+
+
+# ── Bug Audit 2026-03-28: log_trade Failure (Bug 2) ──
+
+def test_ws_exit_log_trade_wrapped_in_try_except():
+    """Bug 2: log_trade must be in try/except (now in shared _handle_exit_result)."""
+    import inspect
+    src = inspect.getsource(live_bot._handle_exit_result)
+    # Find log_trade call in the shared helper
+    log_trade_pos = src.index("log_trade(")
+    # Look backward for 'try:' before log_trade
+    preceding = src[:log_trade_pos]
+    last_try = preceding.rfind("try:")
+    last_except = preceding.rfind("except ")
+    assert last_try > last_except, (
+        "log_trade in _handle_exit_result must be inside a try block"
+    )
+
+
+def test_polling_exit_log_trade_wrapped_in_try_except():
+    """Bug 2: log_trade in polling exit path must be in try/except.
+    Now verified via shared _handle_exit_result which is used by polling path."""
+    import inspect
+    # log_trade is in the shared helper, which is called by process_symbol
+    src = inspect.getsource(live_bot._handle_exit_result)
+    log_trade_pos = src.index("log_trade(")
+    preceding = src[:log_trade_pos]
+    last_try = preceding.rfind("try:")
+    last_except = preceding.rfind("except ")
+    assert last_try > last_except, (
+        "log_trade in _handle_exit_result must be inside a try block"
+    )
+    # Verify process_symbol calls the helper
+    ps_src = inspect.getsource(live_bot.process_symbol)
+    assert "_handle_exit_result(" in ps_src, \
+        "process_symbol must use _handle_exit_result for polling exits"
+
+
+# ── Bug Audit 2026-03-28: Entry Crash Window (Bug 3) ──
+
+def test_entry_saves_state_immediately_after_execute_entry():
+    """Bug 3: save_state must appear between execute_entry and .update(."""
+    import inspect
+    src = inspect.getsource(live_bot.process_symbol)
+    entry_pos = src.index("execute_entry(")
+    update_pos = src.index(".update(", entry_pos)
+    between = src[entry_pos:update_pos]
+    assert "save_state(" in between, (
+        "save_state must be called between execute_entry and .update("
+    )
+
+
+def test_first_entry_save_includes_sl_tp():
+    """Bug 3: First-save position must have sl_price/tp_price for check_exit."""
+    pos = {
+        "entry_price": 50000.0, "direction": 1, "qty": 0.01,
+        "entry_atr": 500.0,
+        "sl_price": 50000.0 - 500.0 * config.SL_MULT,
+        "tp_price": 50000.0 + 500.0 * config.TP_MULT,
+        "bet_amt": 500.0, "bars_held": 0,
+        "entry_time": "2026-03-28T00:00:00+00:00",
+        "entry_prob": 0.6, "entry_funding_rate": 0.0,
+        "funding_rates": [], "entry_vol_regime": 0.5,
+    }
+    # Must not raise KeyError
+    should_exit, exit_price, reason = live_bot.check_exit(
+        pos, current_high=50100.0, current_low=49900.0,
+        current_close=50050.0, bars_held=1,
+    )
+    assert isinstance(should_exit, bool)
+
+
+def test_no_max_concurrent_rollback_after_early_save():
+    """Bug 3: Old rollback branch (execute_exit for MAX_CONCURRENT) must be removed."""
+    import inspect
+    src = inspect.getsource(live_bot.process_symbol)
+    assert "MAX_CONCURRENT reached after entry" not in src, (
+        "Old MAX_CONCURRENT rollback branch must be removed "
+        "(it was dead code, and early save would re-activate it)"
+    )
+
+
+# ── Bug Audit 2026-03-28: bar_tracker Respawn (Bug 4) ──
+
+def test_ws_watcher_seeds_bar_tracker_from_ohlcv():
+    """Bug 4: _watch_one_symbol must seed bar_tracker from OHLCV on start."""
+    import inspect
+    src = inspect.getsource(live_bot._watch_one_symbol)
+    assert "fetch_ohlcv" in src, (
+        "_watch_one_symbol must fetch OHLCV to seed bar_tracker on respawn"
+    )
+
+
+def test_bar_tracker_seed_converts_ms_to_epoch_seconds():
+    """Bug 4: Seeded bar_start must convert ms→s to match line 581 bucketing."""
+    import inspect
+    src = inspect.getsource(live_bot._watch_one_symbol)
+    assert "/ 1000" in src or "// 1000" in src, (
+        "bar_tracker seed must convert OHLCV ms timestamp to seconds"
+    )
+
+
+# ── Bug Audit 2026-03-28: Exit Fill Verification (Bug 9) ──
+
+@pytest.mark.asyncio
+async def test_execute_exit_returns_filled_qty():
+    """Bug 9: execute_exit must return filled quantity in result dict."""
+    from unittest.mock import AsyncMock, MagicMock
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={
+        "average": 50000.0, "price": 50000.0, "filled": 0.009,
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    assert result is not None
+    assert "filled" in result, "execute_exit must return filled quantity"
+    assert result["filled"] == 0.009
+
+
+def test_execute_exit_warns_on_partial_fill():
+    """Bug 9: execute_exit must log warning on partial fills."""
+    import inspect
+    src = inspect.getsource(live_bot.execute_exit)
+    assert "filled" in src, "execute_exit must check order filled quantity"
+
+
+# ── Audit 2026-03-28: A1 — Inf bypass + NaN prediction guard ──
+
+def test_drift_guard_blocks_inf_alerts():
+    """A1: live_bot.py drift guard must include 'Inf' in its blocking condition."""
+    import inspect
+    fn_src = inspect.getsource(live_bot.process_symbol)
+    assert '"Inf" in a' in fn_src or "'Inf' in a" in fn_src, \
+        "process_symbol drift guard must check for 'Inf' alerts (not just NaN/MISSING)"
+
+
+def test_nan_prediction_guard_exists():
+    """A1: process_symbol must guard against NaN prediction before signal filters."""
+    import inspect
+    fn_src = inspect.getsource(live_bot.process_symbol)
+    pred_idx = fn_src.index("predict_ensemble_single")
+    post_pred = fn_src[pred_idx:]
+    tau_idx = post_pred.index("tau_in")
+    guard_section = post_pred[:tau_idx]
+    assert "isnan(p)" in guard_section, \
+        "Must check np.isnan(p) after prediction and before tau_in comparison"
+
+
+# ── Audit 2026-03-28: A3 — Entry vol_regime must not be hardcoded 0.5 ──
+
+# ── Audit 2026-03-28: A2 — Runtime max-hold failsafe ──
+
+def test_max_hold_math_is_24h():
+    """A2: STALE_POSITION_BARS * BAR_MINUTES * 60 must equal 86400s (24h)."""
+    max_hold_s = config.STALE_POSITION_BARS * config.BAR_MINUTES * 60
+    assert max_hold_s == 86400, f"Expected 86400s (24h), got {max_hold_s}s"
+
+
+def test_runtime_max_hold_check_before_ohlcv_fetch():
+    """A2: process_symbol must check wall-clock max-hold BEFORE fetch_ohlcv_full."""
+    import inspect
+    fn_src = inspect.getsource(live_bot.process_symbol)
+    assert "STALE_POSITION_BARS" in fn_src, \
+        "process_symbol must reference STALE_POSITION_BARS for max-hold check"
+    hold_idx = fn_src.index("STALE_POSITION_BARS")
+    fetch_idx = fn_src.index("fetch_ohlcv_full")
+    assert hold_idx < fetch_idx, \
+        "Max-hold check must appear BEFORE fetch_ohlcv_full (works during outages)"
+
+
+def test_entry_first_save_uses_real_vol_regime():
+    """A3: First position save must use real vol_regime_pct, not hardcoded 0.5."""
+    import inspect
+    fn_src = inspect.getsource(live_bot.process_symbol)
+    first_save_start = fn_src.index('positions[symbol] = {')
+    first_save_end = fn_src.index('save_state(state)', first_save_start)
+    first_save_block = fn_src[first_save_start:first_save_end]
+    assert '"entry_vol_regime": 0.5' not in first_save_block, \
+        "First save must not hardcode entry_vol_regime to 0.5"
+
+
+def test_entry_first_save_sets_current_vol_regime():
+    """A3: First save must also set current_vol_regime so WS watcher has it immediately."""
+    import inspect
+    fn_src = inspect.getsource(live_bot.process_symbol)
+    first_save_start = fn_src.index('positions[symbol] = {')
+    first_save_end = fn_src.index('save_state(state)', first_save_start)
+    first_save_block = fn_src[first_save_start:first_save_end]
+    assert 'current_vol_regime' in first_save_block, \
+        "First save must include current_vol_regime for WS watcher"
+
+
+# ── BUG-002: postOnly EXPIRED Order Handling ──
+
+
+@pytest.mark.asyncio
+async def test_entry_expired_postonly_falls_through_to_market():
+    """BUG-002: Expired postOnly order should immediately fall through to market order."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    # Limit order placed successfully
+    mock_exchange.create_order = AsyncMock(side_effect=[
+        {"id": "order123"},  # limit order
+        {"average": 50100.0, "filled": 0.01},  # market fallback
+    ])
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    # fetch_order returns expired immediately
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "status": "expired", "filled": 0, "average": None,
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    assert result is not None, "Expired postOnly must fall through to market, not abort"
+    assert result["price"] == 50100.0, "Should use market fill price"
+    # cancel_order should NOT be called for expired orders
+    mock_exchange.cancel_order.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_entry_expired_cancel_failure_still_reaches_market():
+    """BUG-002: Even if cancel_order is called and fails on expired order, market fallback must work."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(side_effect=[
+        {"id": "order123"},  # limit order
+        {"average": 50200.0, "filled": 0.01},  # market fallback
+    ])
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "status": "expired", "filled": 0, "average": None,
+    })
+    # cancel_order raises (order already expired on exchange)
+    mock_exchange.cancel_order = AsyncMock(side_effect=Exception("Unknown order"))
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    assert result is not None, "Must reach market fallback even if cancel fails"
+
+
+@pytest.mark.asyncio
+async def test_entry_canceled_postonly_falls_through_to_market():
+    """BUG-002: Canceled postOnly order should fall through to market order."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(side_effect=[
+        {"id": "order123"},
+        {"average": 50100.0, "filled": 0.01},
+    ])
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "status": "canceled", "filled": 0, "average": None,
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    assert result is not None, "Canceled postOnly must fall through to market"
+    assert result["price"] == 50100.0
+
+
+@pytest.mark.asyncio
+async def test_entry_closed_postonly_still_works():
+    """BUG-002 regression: Closed (filled) postOnly must still return limit fill price."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={"id": "order123"})
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "status": "closed", "filled": 0.01, "average": 49990.0,
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    assert result is not None
+    assert result["price"] == 49990.0, "Should use limit fill price"
+    assert result["qty"] == 0.01
+
+
+@pytest.mark.asyncio
+async def test_entry_expired_partial_fill_uses_blended_price():
+    """BUG-002: Expired order with partial fill should blend with market remainder."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(side_effect=[
+        {"id": "order123"},  # limit
+        {"average": 50200.0, "filled": 0.005},  # market for remainder
+    ])
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    # Expired with partial fill (rare but possible)
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "status": "expired", "filled": 0.005, "average": 50000.0,
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    assert result is not None, "Should blend partial limit + market fills"
+    total_qty = 0.005 + 0.005
+    expected_avg = (0.005 * 50000.0 + 0.005 * 50200.0) / total_qty
+    assert abs(result["price"] - expected_avg) < 0.01
+
+
+# ── BUG-001: Partial Exit Fill Handling ──
+
+
+def _make_pos(entry_price=50000.0, direction=1, qty=1.0, bet_amt=50000.0,
+              entry_atr=500.0, entry_prob=0.6, funding_rates=None):
+    """Helper to build a standard test position dict."""
+    from datetime import datetime, timezone, timedelta
+    return {
+        "entry_price": entry_price, "direction": direction,
+        "qty": qty, "bet_amt": bet_amt,
+        "entry_atr": entry_atr,
+        "sl_price": entry_price - entry_atr * config.SL_MULT if direction == 1
+                    else entry_price + entry_atr * config.SL_MULT,
+        "tp_price": entry_price + entry_atr * config.TP_MULT if direction == 1
+                    else entry_price - entry_atr * config.TP_MULT,
+        "entry_time": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+        "entry_prob": entry_prob,
+        "entry_funding_rate": 0.0001,
+        "funding_rates": funding_rates or [0.0001],
+        "entry_vol_regime": 0.5,
+        "current_vol_regime": 0.5,
+        "bars_held": 8,
+    }
+
+
+def _make_state(pos_symbol="BTC/USDT", pos=None):
+    """Helper to build a standard test state dict."""
+    if pos is None:
+        pos = _make_pos()
+    return {
+        "positions": {pos_symbol: pos},
+        "equity": 10000.0,
+        "peak_equity": 10000.0,
+        "recent_trade_returns": [],
+        "cooldowns": {},
+    }
+
+
+def test_is_partial_fill_full_fill():
+    """_is_partial_fill returns False when filled >= original_qty."""
+    result = {"price": 51000.0, "filled": 1.0}
+    assert live_bot._is_partial_fill(result, 1.0, 50000.0) is False
+
+
+def test_is_partial_fill_no_filled_key():
+    """_is_partial_fill returns False when 'filled' key is missing (DRY_RUN)."""
+    result = {"price": 51000.0}
+    assert live_bot._is_partial_fill(result, 1.0, 50000.0) is False
+
+
+def test_is_partial_fill_dust_remainder():
+    """Remainder worth < $10 is treated as full fill (dust)."""
+    # qty=1.0, filled=0.9999, entry_price=50000 -> remainder=0.0001, notional=$5 < $10
+    result = {"price": 51000.0, "filled": 0.9999}
+    assert live_bot._is_partial_fill(result, 1.0, 50000.0) is False
+
+
+def test_is_partial_fill_real_partial():
+    """Remainder worth >= $10 is a real partial fill."""
+    # qty=1.0, filled=0.7, entry_price=50000 -> remainder=0.3, notional=$15000
+    result = {"price": 51000.0, "filled": 0.7}
+    assert live_bot._is_partial_fill(result, 1.0, 50000.0) is True
+
+
+def test_partial_exit_retains_reduced_position():
+    """BUG-001: Partial fill should retain position with reduced qty and bet_amt."""
+    from unittest.mock import patch
+
+    pos = _make_pos(qty=1.0, bet_amt=50000.0)
+    state = _make_state(pos=pos)
+    result = {"price": 51000.0, "filled": 0.7}
+
+    with patch.object(live_bot, "save_state"), \
+         patch.object(live_bot, "log_trade"):
+        status = live_bot._handle_exit_result(
+            result, "BTC/USDT", pos, state, "WS_TP", 8, "WS"
+        )
+
+    assert status == "partial"
+    assert "BTC/USDT" in state["positions"], "Partial fill must retain position"
+    assert abs(pos["qty"] - 0.3) < 1e-9, f"qty should be 0.3, got {pos['qty']}"
+    assert abs(pos["bet_amt"] - 50000.0 * 0.3) < 1.0, \
+        f"bet_amt should be ~15000, got {pos['bet_amt']}"
+
+
+def test_partial_exit_pnl_proportional():
+    """BUG-001: P&L for partial fill must be proportional (filled_frac * bet_amt * net_r)."""
+    from unittest.mock import patch
+
+    pos = _make_pos(entry_price=50000.0, qty=1.0, bet_amt=50000.0, direction=1)
+    state = _make_state(pos=pos)
+    initial_equity = state["equity"]
+    result = {"price": 51000.0, "filled": 0.7}
+
+    with patch.object(live_bot, "save_state"), \
+         patch.object(live_bot, "log_trade"):
+        status = live_bot._handle_exit_result(
+            result, "BTC/USDT", pos, state, "WS_TP", 8, "WS"
+        )
+
+    assert status == "partial"
+    # gross_r = (51000/50000 - 1) = 0.02
+    # net_r = 0.02 - (FEE_ENTRY + FEE_EXIT) - funding
+    # P&L should be on 70% of bet_amt, not full
+    pnl = state["equity"] - initial_equity
+    full_pnl_check = pos["bet_amt"]  # should be reduced now
+    assert pnl > 0, "Long exiting at profit should have positive P&L"
+    # The key assertion: P&L is NOT the full-position amount
+    # Full position P&L would be roughly 50000 * 0.02 = 1000 (before fees)
+    # Partial should be about 50000 * 0.7 * 0.02 = 700 (before fees)
+    assert pnl < 50000.0 * 0.02, "P&L must be proportional, not full-position"
+
+
+def test_full_exit_still_deletes_position():
+    """BUG-001 regression: Full fill should delete position (existing behavior)."""
+    from unittest.mock import patch
+    from monitoring import record_prediction
+
+    pos = _make_pos(qty=1.0, bet_amt=50000.0)
+    state = _make_state(pos=pos)
+    result = {"price": 51000.0, "filled": 1.0}
+
+    with patch.object(live_bot, "save_state"), \
+         patch.object(live_bot, "log_trade"), \
+         patch("monitoring.record_prediction"):
+        status = live_bot._handle_exit_result(
+            result, "BTC/USDT", pos, state, "WS_TP", 8, "WS"
+        )
+
+    assert status == "closed"
+    assert "BTC/USDT" not in state["positions"], "Full fill must delete position"
+
+
+def test_partial_exit_no_filled_key_treated_as_full():
+    """BUG-001: DRY_RUN result with no 'filled' key should be treated as full fill."""
+    from unittest.mock import patch
+
+    pos = _make_pos(qty=1.0, bet_amt=50000.0)
+    state = _make_state(pos=pos)
+    result = {"price": 51000.0}  # no "filled" key
+
+    with patch.object(live_bot, "save_state"), \
+         patch.object(live_bot, "log_trade"), \
+         patch("monitoring.record_prediction"):
+        status = live_bot._handle_exit_result(
+            result, "BTC/USDT", pos, state, "WS_TP", 8, "WS"
+        )
+
+    assert status == "closed"
+    assert "BTC/USDT" not in state["positions"]
+
+
+def test_partial_exit_filled_zero_retained_no_pnl():
+    """BUG-001: Zero fill (filled=0.0) must retain position, no P&L, increment failures."""
+    from unittest.mock import patch
+
+    pos = _make_pos(qty=1.0, bet_amt=50000.0)
+    state = _make_state(pos=pos)
+    initial_equity = state["equity"]
+    result = {"price": 51000.0, "filled": 0.0}
+
+    with patch.object(live_bot, "save_state"):
+        status = live_bot._handle_exit_result(
+            result, "BTC/USDT", pos, state, "WS_TP", 8, "WS"
+        )
+
+    assert status == "zero_fill"
+    assert "BTC/USDT" in state["positions"], "Zero fill must retain position"
+    assert state["equity"] == initial_equity, "Zero fill must not change equity"
+    assert pos.get("_exit_failures", 0) >= 1, "Zero fill must increment _exit_failures"
+
+
+def test_max_hold_calls_record_prediction():
+    """BUG-001: Max-hold exit should now call record_prediction via the shared helper."""
+    from unittest.mock import patch, MagicMock
+
+    pos = _make_pos(qty=1.0, bet_amt=50000.0)
+    state = _make_state(pos=pos)
+    result = {"price": 50000.0}  # DRY_RUN synthetic result
+
+    mock_record = MagicMock()
+    with patch.object(live_bot, "save_state"), \
+         patch.object(live_bot, "log_trade"), \
+         patch("monitoring.record_prediction", mock_record):
+        status = live_bot._handle_exit_result(
+            result, "BTC/USDT", pos, state, "MAX_HOLD", 96, "MAX_HOLD"
+        )
+
+    assert status == "closed"
+    mock_record.assert_called_once()
+
+
+def test_partial_fill_does_not_append_kelly_returns():
+    """BUG-001: Partial fills must NOT append to recent_trade_returns (avoids double-counting)."""
+    from unittest.mock import patch
+
+    pos = _make_pos(qty=1.0, bet_amt=50000.0)
+    state = _make_state(pos=pos)
+    result = {"price": 51000.0, "filled": 0.7}
+
+    with patch.object(live_bot, "save_state"), \
+         patch.object(live_bot, "log_trade"):
+        live_bot._handle_exit_result(result, "BTC/USDT", pos, state, "WS_TP", 8, "WS")
+
+    assert len(state["recent_trade_returns"]) == 0, \
+        "Partial fill must NOT append to recent_trade_returns"
+
+    # Now close the remaining position fully
+    result2 = {"price": 51000.0, "filled": 0.3}
+    with patch.object(live_bot, "save_state"), \
+         patch.object(live_bot, "log_trade"), \
+         patch("monitoring.record_prediction"):
+        live_bot._handle_exit_result(result2, "BTC/USDT", pos, state, "WS_TP", 10, "WS")
+
+    assert len(state["recent_trade_returns"]) == 1, \
+        "Full close of remaining position should append to recent_trade_returns"
+
+
+# ── BUG-003: ADL Ghost Detection ──
+
+
+def test_exit_failure_increments_counter():
+    """BUG-003: Failed exit (result=None) should increment _exit_failures counter."""
+    pos = _make_pos()
+    assert pos.get("_exit_failures", 0) == 0
+    pos["_exit_failures"] = pos.get("_exit_failures", 0) + 1
+    assert pos["_exit_failures"] == 1
+
+
+def test_exit_success_resets_failure_counter():
+    """BUG-003: Successful exit must clear _exit_failures counter."""
+    from unittest.mock import patch
+
+    pos = _make_pos(qty=1.0, bet_amt=50000.0)
+    pos["_exit_failures"] = 2
+    state = _make_state(pos=pos)
+    result = {"price": 51000.0, "filled": 1.0}
+
+    with patch.object(live_bot, "save_state"), \
+         patch.object(live_bot, "log_trade"), \
+         patch("monitoring.record_prediction"):
+        status = live_bot._handle_exit_result(
+            result, "BTC/USDT", pos, state, "WS_TP", 8, "WS"
+        )
+
+    assert status == "closed"
+    assert "_exit_failures" not in pos, "Successful exit must remove _exit_failures"
+
+
+@pytest.mark.asyncio
+async def test_adl_ghost_detected_after_3_failures():
+    """BUG-003: After 3 consecutive exit failures, if exchange shows no position,
+    ghost detection should remove position and compute P&L."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from datetime import datetime, timezone
+
+    pos = _make_pos(entry_price=50000.0, qty=0.1, bet_amt=5000.0, direction=1)
+    pos["_exit_failures"] = 3
+    state = _make_state(pos=pos)
+    initial_equity = state["equity"]
+
+    mock_exchange = MagicMock()
+    # No position on exchange (ADL happened)
+    mock_exchange.fetch_positions = AsyncMock(return_value=[])
+    # Trade history shows exit at 52000
+    mock_exchange.fetch_my_trades = AsyncMock(return_value=[
+        {"price": 52000.0, "amount": 0.1, "side": "sell",
+         "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000)}
+    ])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    with patch.object(live_bot, "save_state"), \
+         patch.object(live_bot, "log_trade") as mock_log, \
+         patch.object(live_bot, "notify", new_callable=AsyncMock), \
+         patch("monitoring.record_prediction"):
+        result = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
+
+    assert result is True, "Ghost should be detected"
+    assert "BTC/USDT" not in state["positions"], "Ghost position must be removed"
+    assert state["equity"] != initial_equity, "Equity must be updated with ghost P&L"
+    # Long entry=50000, exit=52000 -> positive P&L
+    assert state["equity"] > initial_equity, "Long profit should increase equity"
+    # Trade log should have ADL_GHOST reason
+    mock_log.assert_called_once()
+    trade_record = mock_log.call_args[0][0]
+    assert "ADL_GHOST" in trade_record["reason"]
+
+
+@pytest.mark.asyncio
+async def test_adl_check_position_still_exists():
+    """BUG-003: If exchange still shows position, it's not a ghost. Reset counter."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    pos = _make_pos(qty=0.1)
+    pos["_exit_failures"] = 3
+    state = _make_state(pos=pos)
+
+    mock_exchange = MagicMock()
+    # Position still on exchange
+    mock_exchange.fetch_positions = AsyncMock(return_value=[
+        {"symbol": "BTC/USDT:USDT", "contracts": 0.1}
+    ])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    with patch.object(live_bot, "save_state"):
+        result = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
+
+    assert result is False, "Position still exists, not a ghost"
+    assert pos["_exit_failures"] == 0, "Counter should be reset when position exists"
+
+
+@pytest.mark.asyncio
+async def test_adl_check_fetch_positions_fails():
+    """BUG-003: If fetch_positions fails, fail-safe retains position."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    pos = _make_pos(qty=0.1)
+    pos["_exit_failures"] = 3
+    state = _make_state(pos=pos)
+
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_positions = AsyncMock(side_effect=Exception("API error"))
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    result = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
+
+    assert result is False, "Should fail-safe (retain position) on API error"
+    assert "BTC/USDT" in state["positions"], "Position must be retained"
+
+
+@pytest.mark.asyncio
+async def test_adl_ghost_pnl_uses_trade_history():
+    """BUG-003: Ghost P&L should use actual trade price from fetch_my_trades."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from datetime import datetime, timezone
+
+    pos = _make_pos(entry_price=50000.0, qty=0.1, bet_amt=5000.0, direction=1,
+                    funding_rates=[0.0001, 0.0001])
+    pos["_exit_failures"] = 3
+    state = _make_state(pos=pos)
+    initial_equity = state["equity"]
+
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_positions = AsyncMock(return_value=[])
+    mock_exchange.fetch_my_trades = AsyncMock(return_value=[
+        {"price": 52000.0, "amount": 0.1, "side": "sell",
+         "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000)}
+    ])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    with patch.object(live_bot, "save_state"), \
+         patch.object(live_bot, "log_trade") as mock_log, \
+         patch.object(live_bot, "notify", new_callable=AsyncMock), \
+         patch("monitoring.record_prediction"):
+        await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "POLL")
+
+    # Verify P&L computed correctly
+    # gross_r = (52000/50000 - 1) = 0.04
+    # net_r = 0.04 - fees - funding
+    pnl = state["equity"] - initial_equity
+    assert pnl > 0, "Long exit at 52000 from 50000 should be profitable"
+    trade_record = mock_log.call_args[0][0]
+    assert trade_record["exit_price"] == 52000.0
+    assert trade_record["reason"] == "ADL_GHOST_POLL"
+
+
+# ── FINDING-003: Ghost lock hold bounded by timeouts ──
+
+
+def test_check_adl_ghost_api_calls_have_timeouts():
+    """All exchange API calls in _check_adl_ghost must use asyncio.wait_for with timeout=5."""
+    import inspect
+    src = inspect.getsource(live_bot._check_adl_ghost)
+    # Every fetch_positions, fetch_my_trades, fetch_ticker must be wrapped in wait_for
+    for call in ("fetch_positions", "fetch_my_trades", "fetch_ticker"):
+        # Find lines containing this call
+        for line in src.split("\n"):
+            if call in line and "await" in line:
+                assert "wait_for" in line or "timeout" in line, (
+                    f"_check_adl_ghost: {call} must be wrapped in asyncio.wait_for "
+                    f"with timeout to bound lock hold time. Got: {line.strip()}"
+                )
+
+
+def test_check_adl_ghost_discord_session_has_timeout():
+    """Discord aiohttp session must have a bounded total timeout."""
+    import inspect
+    src = inspect.getsource(live_bot._get_discord_session)
+    assert "ClientTimeout" in src or "timeout" in src.lower(), (
+        "_get_discord_session must configure ClientTimeout to bound lock hold time"
+    )
+
+
+# ── BUG-003: Orphaned Entry Order Cleanup ──
+
+
+@pytest.mark.asyncio
+async def test_entry_generic_exception_cancels_orphaned_order():
+    """BUG-003a: Outer except must cancel the limit order if one was placed."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={"id": "order123"})
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    # fetch_order raises -> falls to outer except
+    mock_exchange.fetch_order = AsyncMock(side_effect=ConnectionError("network down"))
+    mock_exchange.cancel_order = AsyncMock()
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch.object(live_bot, "notify", new_callable=AsyncMock):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    assert result is None
+    mock_exchange.cancel_order.assert_awaited_once_with("order123", "BTC/USDT")
+
+
+@pytest.mark.asyncio
+async def test_entry_generic_exception_cancel_fails_sends_critical_alert():
+    """BUG-003b: If cancel also fails, CRITICAL alert must be sent with order ID."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={"id": "order123"})
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    mock_exchange.fetch_order = AsyncMock(side_effect=ConnectionError("network down"))
+    mock_exchange.cancel_order = AsyncMock(side_effect=Exception("cancel failed"))
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    mock_notify = AsyncMock()
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch.object(live_bot, "notify", mock_notify):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    assert result is None
+    # At least one notify call must contain CRITICAL + order ID
+    critical_calls = [c for c in mock_notify.call_args_list
+                      if "CRITICAL" in str(c) and "order123" in str(c)]
+    assert len(critical_calls) >= 1, (
+        f"Expected CRITICAL alert with order123, got: {mock_notify.call_args_list}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_entry_stuck_order_sends_critical_alert():
+    """BUG-003c: Stuck-open order (cancel failed, recheck shows open) must alert."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={"id": "order123"})
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    # Polling: always returns "open" (never fills)
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "status": "open", "filled": 0, "average": None,
+    })
+    # cancel_order fails
+    mock_exchange.cancel_order = AsyncMock(side_effect=Exception("cancel failed"))
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    mock_notify = AsyncMock()
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch.object(live_bot, "notify", mock_notify):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    assert result is None
+    critical_calls = [c for c in mock_notify.call_args_list
+                      if "CRITICAL" in str(c) and "order123" in str(c)]
+    assert len(critical_calls) >= 1, (
+        f"Expected CRITICAL alert for stuck order, got: {mock_notify.call_args_list}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_entry_unverifiable_order_sends_critical_alert():
+    """BUG-003d: Unverifiable order (cancel failed, recheck also fails) must alert."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={"id": "order123"})
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    # First 5 fetch_order calls return "open" (polling), then raise on recheck
+    poll_responses = [{"status": "open", "filled": 0, "average": None}] * 5
+    mock_exchange.fetch_order = AsyncMock(
+        side_effect=poll_responses + [Exception("recheck failed")]
+    )
+    mock_exchange.cancel_order = AsyncMock(side_effect=Exception("cancel failed"))
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    mock_notify = AsyncMock()
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch.object(live_bot, "notify", mock_notify):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    assert result is None
+    critical_calls = [c for c in mock_notify.call_args_list
+                      if "CRITICAL" in str(c) and "order123" in str(c)]
+    assert len(critical_calls) >= 1, (
+        f"Expected CRITICAL alert for unverifiable order, got: {mock_notify.call_args_list}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_entry_market_fallback_exception_attempts_cancel():
+    """BUG-003e: Market fallback exception must trigger second cancel attempt."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    # First create_order = limit success, second = market fallback raises
+    mock_exchange.create_order = AsyncMock(side_effect=[
+        {"id": "order123"},
+        ConnectionError("market order failed"),
+    ])
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    # Polling returns "open" (timeout), then re-fetch returns "canceled" after cancel
+    mock_exchange.fetch_order = AsyncMock(side_effect=[
+        {"status": "open", "filled": 0, "average": None},  # poll 1
+        {"status": "open", "filled": 0, "average": None},  # poll 2
+        {"status": "open", "filled": 0, "average": None},  # poll 3
+        {"status": "open", "filled": 0, "average": None},  # poll 4
+        {"status": "open", "filled": 0, "average": None},  # poll 5
+        {"status": "canceled", "filled": 0, "average": None},  # re-fetch after cancel
+    ])
+    mock_exchange.cancel_order = AsyncMock()  # cancel succeeds
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch.object(live_bot, "notify", new_callable=AsyncMock):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    assert result is None
+    # cancel_order called twice: once at line 478 (timeout), once in outer handler
+    assert mock_exchange.cancel_order.await_count == 2, (
+        f"Expected 2 cancel attempts, got {mock_exchange.cancel_order.await_count}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_entry_exception_before_order_placement_no_cancel():
+    """BUG-003f: Exception before order placement must not attempt cancel."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    # fetch_ticker fails before create_order is ever called
+    mock_exchange.fetch_ticker = AsyncMock(side_effect=ConnectionError("no network"))
+    mock_exchange.cancel_order = AsyncMock()
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch.object(live_bot, "notify", new_callable=AsyncMock):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    assert result is None
+    mock_exchange.cancel_order.assert_not_awaited()

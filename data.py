@@ -37,6 +37,18 @@ def _save_cache(df: pd.DataFrame, path: str):
     os.replace(tmp_path, path)
 
 
+async def _load_cache_async(path: str) -> pd.DataFrame:
+    """Non-blocking wrapper: runs _load_cache in a thread pool."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, _load_cache, path)
+
+
+async def _save_cache_async(df: pd.DataFrame, path: str):
+    """Non-blocking wrapper: runs _save_cache in a thread pool."""
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, _save_cache, df, path)
+
+
 class AsyncExecutor:
     """
     CCXT Pro executor with caching.
@@ -97,7 +109,7 @@ class AsyncExecutor:
             since_ms = now_ms - (limit * tf_seconds * 1000)
 
         cache_file = _cache_path(symbol, timeframe)
-        cached_df = _load_cache(cache_file)
+        cached_df = await _load_cache_async(cache_file)
         fetch_since = since_ms
 
         if not cached_df.empty:
@@ -154,7 +166,7 @@ class AsyncExecutor:
             return df
         df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
         if all_rows:
-            _save_cache(df, cache_file)
+            await _save_cache_async(df, cache_file)
 
         if len(df) > limit:
             df = df.tail(limit).reset_index(drop=True)
@@ -170,7 +182,7 @@ class AsyncExecutor:
     ) -> pd.DataFrame:
         """Fetch historical funding rates (8h intervals). Free on Binance Futures."""
         cache_file = _cache_path(symbol, "funding")
-        cached_df = _load_cache(cache_file)
+        cached_df = await _load_cache_async(cache_file)
         if self._cache_only:
             return cached_df if not cached_df.empty else pd.DataFrame(columns=["timestamp", "funding_rate"])
         fetch_since = since_ms
@@ -222,7 +234,7 @@ class AsyncExecutor:
         if not df.empty:
             df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
             if all_rows:
-                _save_cache(df, cache_file)
+                await _save_cache_async(df, cache_file)
         return df
 
     # ──────────────────────────────────────────────────────
@@ -235,7 +247,7 @@ class AsyncExecutor:
     ) -> pd.DataFrame:
         """Fetch historical open interest using CCXT unified method."""
         cache_file = _cache_path(symbol, f"oi_{timeframe}")
-        cached_df = _load_cache(cache_file)
+        cached_df = await _load_cache_async(cache_file)
         if self._cache_only:
             return cached_df if not cached_df.empty else pd.DataFrame(columns=["timestamp", "open_interest", "oi_value"])
         fetch_since = since_ms
@@ -300,7 +312,7 @@ class AsyncExecutor:
         if not df.empty:
             df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
             if all_rows:
-                _save_cache(df, cache_file)
+                await _save_cache_async(df, cache_file)
         return df
 
     # ──────────────────────────────────────────────────────
@@ -313,7 +325,7 @@ class AsyncExecutor:
     ) -> pd.DataFrame:
         """Fetch taker buy volume from Binance futures klines (index 9)."""
         cache_file = _cache_path(symbol, f"taker_vol_{timeframe}")
-        cached_df = _load_cache(cache_file)
+        cached_df = await _load_cache_async(cache_file)
         if self._cache_only:
             return cached_df if not cached_df.empty else pd.DataFrame(columns=["timestamp", "taker_buy_volume"])
         fetch_since = since_ms
@@ -380,7 +392,7 @@ class AsyncExecutor:
         if not df.empty:
             df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
             if all_rows:
-                _save_cache(df, cache_file)
+                await _save_cache_async(df, cache_file)
         return df
 
     # ──────────────────────────────────────────────────────
@@ -393,7 +405,7 @@ class AsyncExecutor:
     ) -> pd.DataFrame:
         """Fetch global long/short account ratio from Binance Futures."""
         cache_file = _cache_path(symbol, "ls_ratio")
-        cached_df = _load_cache(cache_file)
+        cached_df = await _load_cache_async(cache_file)
         if self._cache_only:
             return cached_df if not cached_df.empty else pd.DataFrame(columns=["timestamp", "long_short_ratio"])
         fetch_since = since_ms
@@ -459,7 +471,7 @@ class AsyncExecutor:
         if not df.empty:
             df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
             if all_rows:
-                _save_cache(df, cache_file)
+                await _save_cache_async(df, cache_file)
         return df
 
     # ──────────────────────────────────────────────────────
@@ -469,7 +481,7 @@ class AsyncExecutor:
     async def fetch_liquidation_bars(self, symbol: str) -> pd.DataFrame:
         """Read pre-aggregated liquidation bars from cache (written by liq_collector.py)."""
         cache_file = _cache_path(symbol, "liq")
-        return _load_cache(cache_file)
+        return await _load_cache_async(cache_file)
 
     # ──────────────────────────────────────────────────────
     # CROSS-EXCHANGE OHLCV
@@ -487,13 +499,13 @@ class AsyncExecutor:
             results = {}
             for exch_id in exchanges:
                 cache_file = _cache_path(symbol, f"{timeframe}_{exch_id}")
-                results[exch_id] = _load_cache(cache_file)
+                results[exch_id] = await _load_cache_async(cache_file)
             return results
 
         results = {}
         for exch_id in exchanges:
             cache_file = _cache_path(symbol, f"{timeframe}_{exch_id}")
-            cached_df = _load_cache(cache_file)
+            cached_df = await _load_cache_async(cache_file)
 
             # Determine symbol format for each exchange
             if exch_id == "okx":
@@ -553,7 +565,7 @@ class AsyncExecutor:
                 if not df.empty:
                     df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
                     if all_rows:
-                        _save_cache(df, cache_file)
+                        await _save_cache_async(df, cache_file)
                     if len(df) > limit:
                         df = df.tail(limit).reset_index(drop=True)
                 results[exch_id] = df
@@ -581,10 +593,10 @@ class AsyncExecutor:
         """Fetch DVOL (crypto VIX) from Deribit public API. No auth needed."""
         cache_file = os.path.join(CACHE_DIR, f"dvol_{currency.lower()}.csv")
         if self._cache_only:
-            cached = _load_cache(cache_file)
+            cached = await _load_cache_async(cache_file)
             return cached if not cached.empty else pd.DataFrame(columns=["timestamp", "dvol"])
         import aiohttp
-        cached_df = _load_cache(cache_file)
+        cached_df = await _load_cache_async(cache_file)
 
         now_ms = int(pd.Timestamp.utcnow().timestamp() * 1000)
         fetch_since = now_ms - (limit * resolution * 1000)
@@ -641,7 +653,7 @@ class AsyncExecutor:
         if not df.empty:
             df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
             if all_rows:
-                _save_cache(df, cache_file)
+                await _save_cache_async(df, cache_file)
         return df
 
     # ──────────────────────────────────────────────────────
@@ -652,7 +664,7 @@ class AsyncExecutor:
         """Fetch daily macro indicators: VIX, DXY, 10Y yield, yield curve spread.
         Uses yfinance (no auth). Daily resolution, forward-fill to sub-daily bars."""
         cache_file = os.path.join(CACHE_DIR, "macro_daily.csv")
-        cached_df = _load_cache(cache_file)
+        cached_df = await _load_cache_async(cache_file)
         if self._cache_only:
             return cached_df if not cached_df.empty else pd.DataFrame(columns=["timestamp"])
         import yfinance as yf
@@ -707,7 +719,7 @@ class AsyncExecutor:
             macro = pd.concat([cached_df, macro], ignore_index=True)
         if not macro.empty:
             macro = macro.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            _save_cache(macro, cache_file)
+            await _save_cache_async(macro, cache_file)
 
         return macro
 
@@ -718,7 +730,7 @@ class AsyncExecutor:
     async def fetch_fear_greed(self, limit: int = 2000) -> pd.DataFrame:
         """Fetch Crypto Fear & Greed Index (alternative.me, free, daily)."""
         cache_file = os.path.join(CACHE_DIR, "fear_greed.csv")
-        cached = _load_cache(cache_file)
+        cached = await _load_cache_async(cache_file)
         if self._cache_only:
             return cached if not cached.empty else pd.DataFrame(columns=["timestamp", "fear_greed"])
         import aiohttp
@@ -738,7 +750,7 @@ class AsyncExecutor:
 
             if not cached.empty:
                 df = pd.concat([cached, df]).drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            _save_cache(df, cache_file)
+            await _save_cache_async(df, cache_file)
             logger.info("Fear & Greed: %d rows", len(df))
             return df
         except Exception as e:
@@ -748,7 +760,7 @@ class AsyncExecutor:
     async def fetch_defi_tvl(self) -> pd.DataFrame:
         """Fetch total DeFi TVL history (DeFi Llama, free, no auth)."""
         cache_file = os.path.join(CACHE_DIR, "defi_tvl.csv")
-        cached = _load_cache(cache_file)
+        cached = await _load_cache_async(cache_file)
         if self._cache_only:
             return cached if not cached.empty else pd.DataFrame(columns=["timestamp", "tvl"])
         import aiohttp
@@ -768,7 +780,7 @@ class AsyncExecutor:
 
             if not cached.empty:
                 df = pd.concat([cached, df]).drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            _save_cache(df, cache_file)
+            await _save_cache_async(df, cache_file)
             logger.info("DeFi TVL: %d rows", len(df))
             return df
         except Exception as e:
@@ -778,7 +790,7 @@ class AsyncExecutor:
     async def fetch_blockchain_info(self, metric: str = "hash-rate") -> pd.DataFrame:
         """Fetch BTC on-chain data (blockchain.info, free, no auth)."""
         cache_file = os.path.join(CACHE_DIR, f"btc_{metric.replace('-', '_')}.csv")
-        cached = _load_cache(cache_file)
+        cached = await _load_cache_async(cache_file)
         if self._cache_only:
             return cached if not cached.empty else pd.DataFrame(columns=["timestamp", metric.replace("-", "_")])
         import aiohttp
@@ -798,7 +810,7 @@ class AsyncExecutor:
 
             if not cached.empty:
                 df = pd.concat([cached, df]).drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            _save_cache(df, cache_file)
+            await _save_cache_async(df, cache_file)
             logger.info("Blockchain %s: %d rows", metric, len(df))
             return df
         except Exception as e:
