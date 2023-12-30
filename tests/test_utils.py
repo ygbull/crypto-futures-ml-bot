@@ -1,9 +1,12 @@
 import os
 import json
+import inspect
 import tempfile
 import pytest
+import pandas as pd
 
 from utils import ensure_dir, symbol_to_filename, save_json, now_str
+from data import AsyncExecutor
 
 
 def test_symbol_to_filename_standard():
@@ -134,3 +137,27 @@ def test_all_async_methods_no_sync_cache_calls():
             f"{method_name} still uses sync _load_cache()"
         assert "_save_cache(" not in src.replace("_save_cache_async(", ""), \
             f"{method_name} still uses sync _save_cache()"
+
+
+# ── Audit 2026-03-29: CACHE_ONLY fallback column name fix ──
+
+@pytest.mark.asyncio
+async def test_fetch_taker_volume_cache_only_empty_fallback_columns():
+    """CACHE_ONLY empty-cache fallback must return columns matching pipeline."""
+    from unittest.mock import patch, AsyncMock
+
+    exec_ = AsyncExecutor.__new__(AsyncExecutor)
+    exec_._cache_only = True
+
+    with patch("data._load_cache_async", new_callable=AsyncMock,
+               return_value=pd.DataFrame()):
+        result = await exec_.fetch_taker_volume("TEST/USDT", "15m")
+
+    assert list(result.columns) == ["timestamp", "taker_buy_vol", "total_vol"]
+
+
+def test_fetch_taker_volume_no_wrong_column_name():
+    """fetch_taker_volume must never reference the wrong column name 'taker_buy_volume'."""
+    src = inspect.getsource(AsyncExecutor.fetch_taker_volume)
+    assert "taker_buy_volume" not in src, \
+        "Found 'taker_buy_volume' in fetch_taker_volume — should be 'taker_buy_vol'"

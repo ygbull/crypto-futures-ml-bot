@@ -181,7 +181,10 @@ async def main():
             async with sem:
                 return s, await fetch_symbol_data(exec_, s, btc_df)
 
-        tasks = [bounded_fetch(s) for s in config.SYMBOLS]
+        fetch_symbols = list(config.SYMBOLS)
+        if "BTC/USDT" not in fetch_symbols:
+            fetch_symbols.append("BTC/USDT")
+        tasks = [bounded_fetch(s) for s in fetch_symbols]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         symbol_data = {}
@@ -207,6 +210,14 @@ async def main():
             print(f"  ⚠️ {symbol}: empty OHLCV, skipping")
             continue
         prepare_symbol(symbol, symbol_data[symbol], btc_df, macro_df)
+
+    # Always prepare BTC for regime classification even if not traded
+    if "BTC/USDT" not in config.SYMBOLS:
+        if "BTC/USDT" in symbol_data and not symbol_data["BTC/USDT"]["ohlcv"].empty:
+            print("  Preparing BTC/USDT (regime reference, not traded)...", flush=True)
+            prepare_symbol("BTC/USDT", symbol_data["BTC/USDT"], btc_df, macro_df)
+        else:
+            print("  ⚠️ BTC/USDT: could not prepare regime reference data", flush=True)
 
     print("\n✅ All preparation complete.", flush=True)
 

@@ -327,7 +327,7 @@ class AsyncExecutor:
         cache_file = _cache_path(symbol, f"taker_vol_{timeframe}")
         cached_df = await _load_cache_async(cache_file)
         if self._cache_only:
-            return cached_df if not cached_df.empty else pd.DataFrame(columns=["timestamp", "taker_buy_volume"])
+            return cached_df if not cached_df.empty else pd.DataFrame(columns=["timestamp", "taker_buy_vol", "total_vol"])
         fetch_since = since_ms
 
         if not cached_df.empty:
