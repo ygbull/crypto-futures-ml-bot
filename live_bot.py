@@ -1068,15 +1068,17 @@ async def reconcile_exchange_positions(state, exec_):
             except Exception as cancel_err:
                 logger.error("RECONCILE: Failed to cancel order %s for %s: %s", oid, sym, cancel_err)
     except Exception as e:
-        logger.warning("RECONCILE: Could not fetch open orders: %s", e)
+        logger.error("RECONCILE: Could not fetch open orders, aborting: %s", e)
+        await notify(f"CRITICAL: Could not fetch open orders, aborting: {e}")
+        raise RuntimeError(f"Could not fetch open orders: {e}") from e
 
     positions = state.get("positions", {})
     try:
         exchange_positions = await exec_.exchange.fetch_positions()
     except Exception as e:
-        logger.error("Position reconciliation failed: %s", e)
-        await notify(f"WARNING: Position reconciliation failed: {e}")
-        return
+        logger.error("Position reconciliation failed, aborting: %s", e)
+        await notify(f"CRITICAL: Position reconciliation failed, aborting: {e}")
+        raise RuntimeError(f"Position reconciliation failed: {e}") from e
 
     # Build exchange position map
     exchange_map = {}

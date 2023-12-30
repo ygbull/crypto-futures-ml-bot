@@ -126,10 +126,11 @@ def test_dd_scale_halted():
 
 def test_get_bucket():
     """Symbols should be assigned to correct correlation buckets."""
-    assert config.get_bucket("BTC/USDT") == "btc_corr"
-    assert config.get_bucket("SOL/USDT") == "btc_corr"
+    assert config.get_bucket("SOL/USDT") == "l1_high_beta"
     assert config.get_bucket("BNB/USDT") == "alt_major"
-    assert config.get_bucket("DOGE/USDT") == "meme_old"
+    assert config.get_bucket("DOGE/USDT") == "meme"
+    assert config.get_bucket("SNX/USDT") == "defi_oracle"
+    assert config.get_bucket("AXS/USDT") == "gaming_meta"
     assert config.get_bucket("UNKNOWN/USDT") == "other"
 
 
@@ -2234,3 +2235,103 @@ async def test_entry_exception_before_order_placement_no_cancel():
 
     assert result is None
     mock_exchange.cancel_order.assert_not_awaited()
+
+
+# ── Audit 2026-03-29: Fail-Closed Startup Reconciliation ──
+
+@pytest.mark.asyncio
+async def test_reconcile_aborts_on_fetch_positions_failure():
+    """Reconciliation must abort startup when fetch_positions() fails."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_open_orders = AsyncMock(return_value=[])
+    mock_exchange.fetch_positions = AsyncMock(side_effect=Exception("API timeout"))
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    state = {"positions": {}, "equity": 10000.0}
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch.object(live_bot, "notify", new_callable=AsyncMock):
+            with pytest.raises(RuntimeError, match="Position reconciliation failed"):
+                await live_bot.reconcile_exchange_positions(state, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+
+@pytest.mark.asyncio
+async def test_reconcile_aborts_on_fetch_open_orders_failure():
+    """Reconciliation must abort startup when fetch_open_orders() fails."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_open_orders = AsyncMock(side_effect=Exception("connection refused"))
+    mock_exchange.fetch_positions = AsyncMock(return_value=[])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    state = {"positions": {}, "equity": 10000.0}
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch.object(live_bot, "notify", new_callable=AsyncMock):
+            with pytest.raises(RuntimeError, match="Could not fetch open orders"):
+                await live_bot.reconcile_exchange_positions(state, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    # Must abort before ever reaching fetch_positions
+    assert mock_exchange.fetch_positions.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_reconcile_succeeds_when_both_fetches_work():
+    """Regression guard: reconciliation completes without error on happy path."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_open_orders = AsyncMock(return_value=[])
+    mock_exchange.fetch_positions = AsyncMock(return_value=[])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    state = {"positions": {}, "equity": 10000.0}
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = False
+    try:
+        with patch.object(live_bot, "notify", new_callable=AsyncMock), \
+             patch.object(live_bot, "save_state"):
+            await live_bot.reconcile_exchange_positions(state, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    # No exception raised — success
+
+
+@pytest.mark.asyncio
+async def test_reconcile_skips_in_dry_run():
+    """DRY_RUN mode must skip reconciliation entirely."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_open_orders = AsyncMock()
+    mock_exchange.fetch_positions = AsyncMock()
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    state = {"positions": {}, "equity": 10000.0}
+
+    orig_dry = live_bot.DRY_RUN
+    live_bot.DRY_RUN = True
+    try:
+        await live_bot.reconcile_exchange_positions(state, mock_exec)
+    finally:
+        live_bot.DRY_RUN = orig_dry
+
+    mock_exchange.fetch_open_orders.assert_not_awaited()
+    mock_exchange.fetch_positions.assert_not_awaited()

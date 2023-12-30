@@ -11,9 +11,10 @@ EXCHANGE_ID = "binance"
 DEFAULT_MARKET_TYPE = "future"
 
 SYMBOLS = [
-    "BTC/USDT", "SOL/USDT", "BNB/USDT",
-    "DOGE/USDT", "XRP/USDT", "ADA/USDT", "AVAX/USDT",
-    "LINK/USDT", "LTC/USDT",
+    "SOL/USDT", "DOGE/USDT", "ADA/USDT",
+    "XRP/USDT", "AVAX/USDT", "BNB/USDT",
+    "SNX/USDT", "RUNE/USDT", "LINK/USDT",
+    "AXS/USDT",
 ]
 
 # ===== Timeframe =====
@@ -170,9 +171,11 @@ MAX_CONCURRENT = 5               # max simultaneous positions
 MAX_PER_BUCKET = 2               # max positions per correlation bucket
 
 CORR_BUCKETS = {
-    "btc_corr": ["BTC/USDT", "SOL/USDT", "AVAX/USDT", "LINK/USDT"],
-    "alt_major": ["BNB/USDT", "XRP/USDT", "ADA/USDT"],
-    "meme_old": ["DOGE/USDT", "LTC/USDT"],
+    "l1_high_beta": ["SOL/USDT", "AVAX/USDT"],
+    "alt_major":    ["BNB/USDT", "XRP/USDT", "ADA/USDT"],
+    "defi_oracle":  ["SNX/USDT", "RUNE/USDT", "LINK/USDT"],
+    "meme":         ["DOGE/USDT"],
+    "gaming_meta":  ["AXS/USDT"],
 }
 
 

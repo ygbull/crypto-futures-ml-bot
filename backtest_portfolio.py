@@ -6,6 +6,7 @@ Unified multi-symbol portfolio backtest.
 - Kelly sizing, volatility targeting, dynamic correlation limits
 """
 import json
+import os
 from collections import deque
 import numpy as np
 import pandas as pd
@@ -97,15 +98,14 @@ def compute_dd_scale(equity, peak_equity):
 
 
 def precompute_candidates(symbol, ds, prob, base_rates, test_start,
-                          btc_ds=None, btc_test_start=None):
+                          btc_ds=None):
     """
     Pre-compute all trade candidates and their outcomes for a symbol.
     Uses identical simulation logic to backtest_bidirectional_quant.
     No cooldown or position tracking — those are handled at portfolio level.
 
-    btc_ds / btc_test_start: BTC price DataFrame and its test_start index,
-    used to compute regime (drawdown from running peak) at each signal.
-    For BTC/USDT itself, its own ds is used.
+    btc_ds: BTC price DataFrame used to compute regime (drawdown from running
+    peak) at each signal. For BTC/USDT itself, its own ds is used.
     """
     n = len(ds)
     candidates = []
@@ -516,8 +516,16 @@ def main():
 
     all_candidates = []
     bh_info = {}  # symbol -> (ds, test_start) for B&H comparison
-    btc_ds_global = None   # BTC's labelled ds, used for regime classification
-    btc_test_start = None
+
+    # Load BTC data for regime classification even if BTC not in SYMBOLS
+    btc_ds_global = None
+    _btc_fname = symbol_to_filename("BTC/USDT")
+    _btc_parquet = f"{PREPARED_DIR}/{_btc_fname}.parquet"
+    if os.path.exists(_btc_parquet):
+        btc_ds_global = pd.read_parquet(_btc_parquet)
+    if btc_ds_global is None or btc_ds_global.empty:
+        print("  \u26a0\ufe0f WARNING: No BTC prepared data found \u2014 regime breakdown will show 'unknown'."
+              " Run prepare.py to generate BTC_USDT.parquet.")
 
     for symbol in config.SYMBOLS:
         fname = symbol_to_filename(symbol)
@@ -543,14 +551,13 @@ def main():
         first_cutoff = min(m["cutoff_idx"] for m in models_list)
         test_start = first_cutoff + config.H + 1
 
-        # Keep BTC ds for regime classification of other symbols
+        # Override with fresh data if BTC is in SYMBOLS
         if symbol == "BTC/USDT":
             btc_ds_global = ds
-            btc_test_start = test_start
 
         candidates = precompute_candidates(
             symbol, ds, prob, base_rates, test_start,
-            btc_ds=btc_ds_global, btc_test_start=btc_test_start,
+            btc_ds=btc_ds_global,
         )
         all_candidates.extend(candidates)
         print(f"  {symbol}: {len(candidates)} candidates (test from bar {test_start})")

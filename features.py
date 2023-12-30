@@ -372,7 +372,7 @@ def add_features(
         d["beta_btc_30"] = (d["r1"].rolling(30 * M).cov(d["btc_r1"]) / d["btc_r1"].rolling(30 * M).var().replace(0, np.nan)).fillna(0.0)
         coin_vol_chg = d["volume"] / d["volume"].shift(1).replace(0, np.nan)
         btc_vol_chg = d["btc_volume"] / d["btc_volume"].shift(1).replace(0, np.nan)
-        d["vol_divergence"] = coin_vol_chg - btc_vol_chg
+        d["vol_divergence"] = (coin_vol_chg - btc_vol_chg).fillna(0.0)
 
         feature_cols += [
             "btc_r1", "btc_r12", "btc_vol_96",
