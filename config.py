@@ -11,10 +11,19 @@ EXCHANGE_ID = "binance"
 DEFAULT_MARKET_TYPE = "future"
 
 SYMBOLS = [
-    "SOL/USDT", "DOGE/USDT", "ADA/USDT",
-    "XRP/USDT", "AVAX/USDT", "BNB/USDT",
-    "SNX/USDT", "RUNE/USDT", "LINK/USDT",
-    "AXS/USDT",
+    # Original 9
+    "BTC/USDT", "SOL/USDT", "BNB/USDT",
+    "DOGE/USDT", "XRP/USDT", "ADA/USDT", "AVAX/USDT",
+    "LINK/USDT", "LTC/USDT",
+    # New 30
+    "ETH/USDT", "MATIC/USDT", "DOT/USDT",
+    "NEAR/USDT", "TRX/USDT", "ATOM/USDT", "INJ/USDT",
+    "BCH/USDT", "ETC/USDT", "FTM/USDT", "HBAR/USDT",
+    "GRT/USDT", "VET/USDT", "ALGO/USDT", "RUNE/USDT",
+    "UNI/USDT", "AAVE/USDT", "CRV/USDT", "SNX/USDT",
+    "OP/USDT", "ARB/USDT", "APT/USDT", "FIL/USDT",
+    "THETA/USDT", "AXS/USDT", "SAND/USDT", "MANA/USDT",
+    "CHZ/USDT", "SUSHI/USDT", "1INCH/USDT",
 ]
 
 # ===== Timeframe =====
@@ -171,11 +180,15 @@ MAX_CONCURRENT = 5               # max simultaneous positions
 MAX_PER_BUCKET = 2               # max positions per correlation bucket
 
 CORR_BUCKETS = {
-    "l1_high_beta": ["SOL/USDT", "AVAX/USDT"],
+    "btc_family":   ["BTC/USDT", "BCH/USDT", "ETC/USDT", "LTC/USDT"],
+    "eth_l2":       ["ETH/USDT", "MATIC/USDT", "OP/USDT", "ARB/USDT"],
+    "l1_high_beta": ["SOL/USDT", "AVAX/USDT", "NEAR/USDT", "APT/USDT", "FTM/USDT", "INJ/USDT"],
+    "l1_infra":     ["DOT/USDT", "ATOM/USDT", "ALGO/USDT", "HBAR/USDT", "VET/USDT", "TRX/USDT"],
+    "defi_oracle":  ["LINK/USDT", "UNI/USDT", "AAVE/USDT", "CRV/USDT", "SNX/USDT", "GRT/USDT", "RUNE/USDT", "SUSHI/USDT", "1INCH/USDT"],
     "alt_major":    ["BNB/USDT", "XRP/USDT", "ADA/USDT"],
-    "defi_oracle":  ["SNX/USDT", "RUNE/USDT", "LINK/USDT"],
     "meme":         ["DOGE/USDT"],
-    "gaming_meta":  ["AXS/USDT"],
+    "gaming_meta":  ["AXS/USDT", "SAND/USDT", "MANA/USDT", "CHZ/USDT"],
+    "misc":         ["FIL/USDT", "THETA/USDT"],
 }
 
 

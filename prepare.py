@@ -110,8 +110,25 @@ def prepare_symbol(symbol, data, btc_df, macro_df,
     """Feature engineering + labeling for one symbol. Save to parquet."""
     print(f"  Preparing {symbol}...", flush=True)
 
+    # Fill any isolated missing 15m bars (Binance historical gaps) before feature engineering.
+    # A single ffilled bar has TR≈0 but ATR14 (rolling avg) stays non-zero, so .replace(0,np.nan)
+    # won't create mid-series NaN rows — preventing temporal gap errors in add_features.
+    ohlcv = data["ohlcv"].copy()
+    if not ohlcv.empty and "timestamp" in ohlcv.columns:
+        ohlcv = ohlcv.set_index("timestamp")
+        full_idx = pd.date_range(ohlcv.index.min(), ohlcv.index.max(),
+                                 freq=f"{config.BAR_MINUTES}min",
+                                 tz=ohlcv.index.tz)
+        n_gaps = len(full_idx) - len(ohlcv)
+        if n_gaps > 0:
+            print(f"  ℹ️ {symbol}: filling {n_gaps} missing 15m bar(s) before feature engineering", flush=True)
+            ohlcv = ohlcv.reindex(full_idx).ffill()
+        ohlcv = ohlcv.reset_index().rename(columns={"index": "timestamp"})
+    else:
+        ohlcv = data["ohlcv"]
+
     df_feat, feature_cols = add_features(
-        data["ohlcv"],
+        ohlcv,
         btc_df=btc_df if symbol != "BTC/USDT" else None,
         funding_df=data["funding"],
         oi_df=data["oi"],
@@ -181,10 +198,7 @@ async def main():
             async with sem:
                 return s, await fetch_symbol_data(exec_, s, btc_df)
 
-        fetch_symbols = list(config.SYMBOLS)
-        if "BTC/USDT" not in fetch_symbols:
-            fetch_symbols.append("BTC/USDT")
-        tasks = [bounded_fetch(s) for s in fetch_symbols]
+        tasks = [bounded_fetch(s) for s in config.SYMBOLS]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         symbol_data = {}
@@ -209,15 +223,10 @@ async def main():
         if symbol_data[symbol]["ohlcv"].empty:
             print(f"  ⚠️ {symbol}: empty OHLCV, skipping")
             continue
-        prepare_symbol(symbol, symbol_data[symbol], btc_df, macro_df)
-
-    # Always prepare BTC for regime classification even if not traded
-    if "BTC/USDT" not in config.SYMBOLS:
-        if "BTC/USDT" in symbol_data and not symbol_data["BTC/USDT"]["ohlcv"].empty:
-            print("  Preparing BTC/USDT (regime reference, not traded)...", flush=True)
-            prepare_symbol("BTC/USDT", symbol_data["BTC/USDT"], btc_df, macro_df)
-        else:
-            print("  ⚠️ BTC/USDT: could not prepare regime reference data", flush=True)
+        try:
+            prepare_symbol(symbol, symbol_data[symbol], btc_df, macro_df)
+        except Exception as e:
+            print(f"  ❌ {symbol}: preparation failed — {e}", flush=True)
 
     print("\n✅ All preparation complete.", flush=True)
 

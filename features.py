@@ -199,7 +199,7 @@ def add_features(
     # ──────────────────────────────────────────────────────
     if funding_df is not None and not funding_df.empty:
         fr = funding_df[["timestamp", "funding_rate"]].copy().sort_values("timestamp")
-        # Merge: each candle gets the most recent funding rate (no timing)
+
         d = pd.merge_asof(d, fr, on="timestamp", direction="backward")
 
         d["funding_rate"] = d["funding_rate"].fillna(0.0)
@@ -372,7 +372,7 @@ def add_features(
         d["beta_btc_30"] = (d["r1"].rolling(30 * M).cov(d["btc_r1"]) / d["btc_r1"].rolling(30 * M).var().replace(0, np.nan)).fillna(0.0)
         coin_vol_chg = d["volume"] / d["volume"].shift(1).replace(0, np.nan)
         btc_vol_chg = d["btc_volume"] / d["btc_volume"].shift(1).replace(0, np.nan)
-        d["vol_divergence"] = (coin_vol_chg - btc_vol_chg).fillna(0.0)
+        d["vol_divergence"] = coin_vol_chg - btc_vol_chg
 
         feature_cols += [
             "btc_r1", "btc_r12", "btc_vol_96",
@@ -406,7 +406,6 @@ def add_features(
             vmean = h["volume"].rolling(24).mean()
             h[pfx + "vol_ratio"] = (h["volume"] / vmean.replace(0, np.nan)).fillna(1.0)
 
-            # Merge to 15m using merge_asof (no timing)
             htf_cols = [c for c in h.columns if c.startswith(pfx)]
             d = pd.merge_asof(d, h[["timestamp"] + htf_cols], on="timestamp", direction="backward")
             for c in htf_cols:
@@ -584,6 +583,10 @@ def add_features(
     feature_cols.append("flow_proxy")
 
     d = d.replace([np.inf, -np.inf], np.nan)
+    # Forward-fill isolated mid-series NaN values (e.g. from .replace(0,np.nan) on a single
+    # zero-denominator bar) so they don't create temporal gaps after dropna.
+    # Leading warmup rows still drop correctly because ffill has no prior value to fill from.
+    d[feature_cols] = d[feature_cols].ffill()
     d = d.dropna(subset=feature_cols).reset_index(drop=True)
 
     # Validate no mid-series temporal gaps (Bug #3 safety net)
