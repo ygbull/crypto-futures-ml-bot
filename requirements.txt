@@ -44,3 +44,4 @@ catboost>=1.2
 yfinance>=1.2.0
 websockets>=13.0
 yarl==1.22.0
+asyncpg>=0.29.0

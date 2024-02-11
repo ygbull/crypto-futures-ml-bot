@@ -209,9 +209,11 @@ def predict_ensemble_single(models_dict, X_row, feature_cols_dict=None,
             X_model = X_row
 
         try:
-            # Ensure 2D input for predict_proba
-            if hasattr(X_model, "values"):
-                X_2d = X_model.values.reshape(1, -1) if X_model.ndim == 1 else X_model.values
+            # Preserve DataFrame column names so fitted models don't warn
+            if hasattr(X_model, "to_frame"):
+                X_2d = X_model.to_frame().T  # Series → 1-row DataFrame
+            elif hasattr(X_model, "iloc"):
+                X_2d = X_model  # Already a DataFrame
             else:
                 X_2d = np.atleast_2d(X_model)
             p = float(model.predict_proba(X_2d)[:, 1][0])

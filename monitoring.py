@@ -10,7 +10,7 @@ import numpy as np
 
 import config
 
-logger = logging.getLogger("monitoring")
+logger = logging.getLogger("bot.monitor")
 
 RETRAIN_FLAG = os.path.join(config.LOG_DIR, "RETRAIN_NEEDED")
 

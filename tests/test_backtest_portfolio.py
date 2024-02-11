@@ -13,7 +13,7 @@ def test_gap_days_do_not_produce_zero_returns():
     """Bug 5: The daily return tracking loop must NOT update prev_day_equity
     inside the while loop, which would produce artificial zero-return entries
     on gap days, diluting vol estimates and inflating position sizes up to 2x."""
-    portfolio_path = os.path.join(os.path.dirname(__file__), '..', 'backtest_portfolio.py')
+    portfolio_path = os.path.join(os.path.dirname(__file__), '..', 'backtesting', 'portfolio.py')
     with open(portfolio_path) as f:
         src = f.read()
 

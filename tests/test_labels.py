@@ -107,7 +107,7 @@ def test_sl_exit_no_double_slippage():
     """Bug 8: For SL exits, gap-through fill already models slippage.
     s_eff must be 0 for SL exits to avoid double-counting.
     Verify in labels.py, backtest.py, and backtest_portfolio.py."""
-    files_to_check = ['labels.py', 'backtest.py', 'backtest_portfolio.py', 'diagnose.py']
+    files_to_check = ['labels.py', 'backtest.py', 'backtesting/candidates.py', 'diagnose.py']
 
     for fname in files_to_check:
         fpath = os.path.join(os.path.dirname(__file__), '..', fname)

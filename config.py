@@ -206,3 +206,11 @@ POLL_SECONDS = 60
 MODEL_DIR = "models"
 PREPARED_DIR = "prepared"
 LOG_DIR = "logs"
+
+# ===== Database (PostgreSQL) =====
+ENABLE_DB = os.getenv("ENABLE_DB", "false").lower() in ("true", "1", "yes")
+DB_HOST = os.getenv("DB_HOST", "postgres")
+DB_PORT = int(os.getenv("DB_PORT", "5432"))
+DB_NAME = os.getenv("DB_NAME", "crypto_bot")
+DB_USER = os.getenv("DB_USER", "bot")
+DB_PASSWORD = REDACTED"DB_PASSWORD", "bot_password")
