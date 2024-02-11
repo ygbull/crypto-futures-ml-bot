@@ -149,7 +149,7 @@ async def test_fetch_taker_volume_cache_only_empty_fallback_columns():
     exec_ = AsyncExecutor.__new__(AsyncExecutor)
     exec_._cache_only = True
 
-    with patch("data._load_cache_async", new_callable=AsyncMock,
+    with patch("data.market._load_cache_async", new_callable=AsyncMock,
                return_value=pd.DataFrame()):
         result = await exec_.fetch_taker_volume("TEST/USDT", "15m")
 

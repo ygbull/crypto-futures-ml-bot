@@ -22,6 +22,8 @@ rsync -avz --delete \
     --exclude='__pycache__' \
     --exclude='.idea' \
     --exclude='tests/' \
+    --exclude='prepared/' \
+    --exclude='catboost_info/' \
     ./ "${SERVER}:${REMOTE_DIR}/"
 
 echo "=== Code synced ==="

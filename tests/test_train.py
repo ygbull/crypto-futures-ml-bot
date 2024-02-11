@@ -147,7 +147,7 @@ def test_incremental_skips_existing_windows(tmp_path):
     # Incremental: pass existing models_list, should train 0 new windows
     # Patch ensemble_train to verify no training calls are made
     from unittest.mock import patch
-    with patch('train.ensemble_train') as mock_train:
+    with patch('training.core.ensemble_train') as mock_train:
         result_incr = train_symbol_rolling(
             "TEST/USDT", ds, feature_cols,
             existing_models_list=result_full["models_list"],

@@ -23,6 +23,33 @@ services:
       timeout: 10s
       retries: 3
       start_period: 2m
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: crypto-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: crypto_bot
+      POSTGRES_USER: bot
+      POSTGRES_PASSWORD: REDACTED
+    mem_limit: "512m"
+    cpus: 0.3
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bot -d crypto_bot"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   liq-collector:
     build:
@@ -46,3 +73,6 @@ services:
       timeout: 10s
       retries: 3
       start_period: 20m
+
+volumes:
+  pgdata:
