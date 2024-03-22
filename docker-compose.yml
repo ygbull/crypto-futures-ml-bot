@@ -74,5 +74,52 @@ services:
       retries: 3
       start_period: 20m
 
+  prometheus:
+    image: prom/prometheus:v3.4.1
+    container_name: crypto-prometheus
+    restart: unless-stopped
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.retention.time=7d'
+    ports:
+      - "9091:9090"
+    mem_limit: "256m"
+    cpus: 0.2
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    container_name: crypto-grafana
+    restart: unless-stopped
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    environment:
+      # Access via SSH tunnel only (ssh -L 3000:localhost:3000 ec2-host).
+      # EC2 security group blocks all inbound except SSH.
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+    ports:
+      - "3000:3000"
+    mem_limit: "256m"
+    cpus: 0.2
+    depends_on:
+      - prometheus
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   pgdata:
+  prometheus_data:
+  grafana_data:

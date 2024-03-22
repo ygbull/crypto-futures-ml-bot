@@ -198,13 +198,14 @@ def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
         if len(idx_train_p) < 1000:
             continue
 
-        X_train, y_train_arr = X_np[idx_train_p], y_np[idx_train_p]
+        X_train = pd.DataFrame(X_np[idx_train_p], columns=feature_cols)
+        y_train_arr = y_np[idx_train_p]
 
         # Split validation: 60% for early stopping, 40% for calibration
         val_split = val_start + int(val_bars * 0.6)
-        X_val_es = X_np[val_start:val_split]
+        X_val_es = pd.DataFrame(X_np[val_start:val_split], columns=feature_cols)
         y_val_es = y_np[val_start:val_split]
-        X_val_cal = X_np[val_split:cutoff]
+        X_val_cal = pd.DataFrame(X_np[val_split:cutoff], columns=feature_cols)
         y_val_cal = y_np[val_split:cutoff]
 
         # Train each model type
@@ -255,7 +256,7 @@ def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
         window_base_rate = float(y_np[:max(1, val_start)].mean())
 
         # Compute ensemble AUC on early-stopping val set only (not calibration holdout)
-        X_val_full = X_np[val_start:val_split]
+        X_val_full = X_val_es  # same slice, already a DataFrame with feature names
         y_val_full = y_np[val_start:val_split]
 
         # Cache per-model probs to avoid redundant predict_proba calls

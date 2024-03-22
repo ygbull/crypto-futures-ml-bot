@@ -164,6 +164,8 @@ async def reconcile_exchange_positions(state, exec_):
             state["peak_equity"] = max(
                 state.get("peak_equity", state["equity"]), state["equity"]
             )
+            from metrics import update_equity, record_trade, update_open_positions
+            update_equity(state["equity"])
             recent_rets = state.setdefault("recent_trade_returns", [])
             recent_rets.append(net_r)
 
@@ -191,6 +193,8 @@ async def reconcile_exchange_positions(state, exec_):
                             trade_id, sym, pnl, state["equity"], actual_exit)
             await notify(f"[{trade_id}] RECONCILE: Ghost {sym} pnl=${pnl:+.2f} eq=${state['equity']:.2f}")
             del positions[sym]
+            record_trade(sym, "L" if d == 1 else "S", "GHOST_RECONCILE")
+            update_open_positions(len(positions))
 
     # Orphaned positions: on exchange but not in state
     for sym, ep in exchange_map.items():
