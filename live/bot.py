@@ -4,6 +4,7 @@ import gc
 import logging
 import os
 import signal
+import time
 import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta, timezone
@@ -87,6 +88,8 @@ async def _watch_one_symbol(symbol, exec_, state, _exit_lock):
                     ws_logger.info("[%s] WS EXIT TRIGGER %s (%s) @ %.2f", trade_id, symbol, reason, exit_price)
                     result = await execute_exit(symbol, pos["direction"], pos["qty"], exec_)
                     if result is None:
+                        from metrics import record_exit_failure
+                        record_exit_failure()
                         pos["_exit_failures"] = pos.get("_exit_failures", 0) + 1
                         if pos["_exit_failures"] >= 3:
                             if await _check_adl_ghost(symbol, pos, state, exec_, "WS"):
@@ -184,6 +187,9 @@ async def main():
         raise RuntimeError("No models found. Run train.py first.")
 
     state = load_state()
+    from metrics import (init_metrics, start_metrics_server, update_equity,
+                         update_open_positions, update_drawdown, record_exit_failure)
+    init_metrics()  # register collectors before reconciliation/crash recovery
     await init_db()
     exec_ = AsyncExecutor(
         config.EXCHANGE_ID, config.API_KEY, config.API_SECRET,
@@ -217,9 +223,11 @@ async def main():
                     result = await execute_exit(sym, pos["direction"], pos["qty"], exec_)
                 except Exception as e:
                     logger.error("  Failed to close %s: %s", sym, e)
+                    record_exit_failure()
                     continue  # don't delete, retry next restart
                 if result is None:
                     logger.error("  Exit returned None for %s, retaining position", sym)
+                    record_exit_failure()
                     continue  # don't delete
             else:
                 # DRY_RUN: synthetic result (no "filled" key -> treated as full fill)
@@ -241,6 +249,13 @@ async def main():
             )
         save_state(state)
 
+    # Seed gauges with post-reconciliation values before first Prometheus scrape
+    update_equity(state["equity"])
+    update_open_positions(len(state.get("positions", {})))
+    _peak = state.get("peak_equity", state["equity"])
+    update_drawdown((1 - state["equity"] / _peak) * 100 if _peak > 0 else 0)
+    start_metrics_server()
+
     # Shared lock to prevent WS and polling from exiting same position
     exit_lock = asyncio.Lock()
 
@@ -252,6 +267,7 @@ async def main():
         cycle = 0
         while not shutdown_event.is_set():
             cycle += 1
+            _t0 = time.monotonic()
 
             # Fetch BTC data (needed for altcoin features)
             btc_df = await exec_.fetch_ohlcv_full(
@@ -287,6 +303,14 @@ async def main():
 
             # Single gc.collect after all symbols (deferred from per-symbol)
             gc.collect()
+
+            # ── Cycle metrics ──
+            from metrics import observe_cycle_duration, update_rolling_auc
+            observe_cycle_duration(time.monotonic() - _t0)
+            update_equity(state["equity"])
+            update_open_positions(len(state["positions"]))
+            _peak = state.get("peak_equity", state["equity"])
+            update_drawdown((1 - state["equity"] / _peak) * 100 if _peak > 0 else 0)
 
             # ── Cycle summary ──
             skipped    = [r for r in cycle_results if r["action"] == "skip"]
@@ -328,6 +352,7 @@ async def main():
                 if auc_result["auc"] is not None:
                     logger.info("Monitoring: AUC=%.3f (%d preds)",
                                 auc_result["auc"], auc_result["n_predictions"])
+                    update_rolling_auc("global", "", auc_result["auc"])
                 if auc_result.get("alert"):
                     await notify(f"Model degradation: AUC={auc_result['auc']:.3f}")
                 from live.exit import _update_auc_halt
@@ -344,6 +369,8 @@ async def main():
                 # Per-symbol AUC check
                 sym_aucs = check_symbol_auc(state)
                 for sym, info in sym_aucs.items():
+                    if info["auc"] is not None:
+                        update_rolling_auc("per_symbol", sym, info["auc"])
                     if info["auc"] is not None and info["auc"] < config.AUC_HALT_THRESHOLD:
                         logger.warning("Symbol %s AUC=%.3f (%d trades) - below threshold",
                                        sym, info["auc"], info["n"])

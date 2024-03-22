@@ -111,6 +111,8 @@ def _handle_exit_result(result, symbol, pos, state, reason, bars_held, caller) -
     if filled_qty is not None and filled_qty == 0:
         logger.warning("[%s] Zero-fill exit for %s, retaining position", trade_id, symbol)
         pos["_exit_failures"] = pos.get("_exit_failures", 0) + 1
+        from metrics import record_exit_failure
+        record_exit_failure()
         return "zero_fill"
 
     # Compute P&L (same formula used by all 3 exit callers)
@@ -144,6 +146,8 @@ def _handle_exit_result(result, symbol, pos, state, reason, bars_held, caller) -
         state["peak_equity"] = max(
             state.get("peak_equity", state["equity"]), state["equity"]
         )
+        from metrics import update_equity
+        update_equity(state["equity"])
 
         # Do NOT append to recent_trade_returns — partial fills are not completed trades
         # Appending would double-count the same trade in Kelly sizing
@@ -187,6 +191,8 @@ def _handle_exit_result(result, symbol, pos, state, reason, bars_held, caller) -
     state["peak_equity"] = max(
         state.get("peak_equity", state["equity"]), state["equity"]
     )
+    from metrics import update_equity, record_trade, update_open_positions
+    update_equity(state["equity"])
 
     # Track trade return for Kelly sizing (only on full close)
     recent_rets = state.setdefault("recent_trade_returns", [])
@@ -216,9 +222,12 @@ def _handle_exit_result(result, symbol, pos, state, reason, bars_held, caller) -
     logger.info("[%s] %s EXIT (%s) %s pnl=$%+.2f net_r=%+.4f eq=$%.2f",
                 trade_id, symbol, reason, dir_str, pnl, net_r, state["equity"])
 
+    record_trade(symbol, "L" if d == 1 else "S", reason)
+
     # Critical state mutations
     pos.pop("_exit_failures", None)
     del state["positions"][symbol]
+    update_open_positions(len(state["positions"]))
     state.setdefault("cooldowns", {})[symbol] = (
         datetime.now(timezone.utc)
         + timedelta(minutes=config.COOLDOWN_BARS * config.BAR_MINUTES)
@@ -322,6 +331,8 @@ async def _check_adl_ghost(symbol, pos, state, exec_, caller) -> bool:
         state["peak_equity"] = max(
             state.get("peak_equity", state["equity"]), state["equity"]
         )
+        from metrics import update_equity as _ue, record_trade as _rt, update_open_positions as _uop
+        _ue(state["equity"])
         # ADL ghost IS a completed trade for Kelly sizing
         recent_rets = state.setdefault("recent_trade_returns", [])
         recent_rets.append(net_r)
@@ -351,6 +362,8 @@ async def _check_adl_ghost(symbol, pos, state, exec_, caller) -> bool:
                         trade_id, symbol, pnl, state["equity"], actual_exit)
 
         del state["positions"][symbol]
+        _rt(symbol, "L" if d == 1 else "S", ghost_reason)
+        _uop(len(state["positions"]))
         state.setdefault("cooldowns", {})[symbol] = (
             datetime.now(timezone.utc)
             + timedelta(minutes=config.COOLDOWN_BARS * config.BAR_MINUTES)

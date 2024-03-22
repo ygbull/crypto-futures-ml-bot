@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import os
+import time
 import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta, timezone
@@ -14,6 +15,7 @@ from live.orders import execute_entry, execute_exit
 from live.data_fetch import fetch_symbol_data
 from risk import compute_kelly_fraction, compute_vol_scale, compute_dd_scale
 from utils import symbol_to_filename
+from metrics import record_entry_skip, observe_entry_latency, update_open_positions, record_exit_failure
 
 logger = logging.getLogger("bot.process")
 
@@ -21,6 +23,12 @@ logger = logging.getLogger("bot.process")
 def _result(action, symbol, **kwargs):
     """Build cycle result dict for structured summary."""
     return {"action": action, "symbol": symbol, **kwargs}
+
+
+def _entry_skip(symbol, reason):
+    """Build skip result + record entry skip metric."""
+    record_entry_skip(reason)
+    return _result("skip", symbol, reason=reason)
 
 
 async def process_symbol(symbol: str, exec_, state: dict,
@@ -59,9 +67,11 @@ async def process_symbol(symbol: str, exec_, state: dict,
                             result = await execute_exit(symbol, pos["direction"], pos["qty"], exec_)
                         except Exception as e:
                             logger.error("Max-hold close failed %s: %s", symbol, e)
+                            record_exit_failure()
                             await notify(f"MAX_HOLD FAILED: {symbol}: {e}")
                             return _result("retry_exit", symbol, reason="max_hold_failed")
                         if result is None:
+                            record_exit_failure()
                             pos["_exit_failures"] = pos.get("_exit_failures", 0) + 1
                             if pos["_exit_failures"] >= 3:
                                 if await _check_adl_ghost(symbol, pos, state, exec_, "MAX_HOLD"):
@@ -149,6 +159,7 @@ async def process_symbol(symbol: str, exec_, state: dict,
 
                 result = await execute_exit(symbol, pos["direction"], pos["qty"], exec_)
                 if result is None:
+                    record_exit_failure()
                     pos["_exit_failures"] = pos.get("_exit_failures", 0) + 1
                     if pos["_exit_failures"] >= 3:
                         if await _check_adl_ghost(symbol, pos, state, exec_, "POLL"):
@@ -195,15 +206,15 @@ async def process_symbol(symbol: str, exec_, state: dict,
 
     # ── Auto-halt check (AUC degradation) ──
     if state.get("entry_halted"):
-        return _result("skip", symbol, reason="auc_halt")
+        return _entry_skip(symbol, "auc_halt")
 
     # ── Portfolio constraints (same as backtest_portfolio.py) ──
     if len(positions) >= config.MAX_CONCURRENT:
-        return _result("skip", symbol, reason="max_concurrent")
+        return _entry_skip(symbol, "max_concurrent")
     bucket = config.get_bucket(symbol)
     bucket_count = sum(1 for s in positions if config.get_bucket(s) == bucket)
     if bucket_count >= config.MAX_PER_BUCKET:
-        return _result("skip", symbol, reason=f"bucket_{bucket}")
+        return _entry_skip(symbol, f"bucket_{bucket}")
 
     # ── Cooldown check (time-based, matches bar-based cooldown in backtest) ──
     cd_expiry = cooldowns.get(symbol)
@@ -212,7 +223,7 @@ async def process_symbol(symbol: str, exec_, state: dict,
             # Legacy int cooldown from old state — convert to expired
             del cooldowns[symbol]
         elif datetime.now(timezone.utc) < datetime.fromisoformat(cd_expiry):
-            return _result("skip", symbol, reason="cooldown")
+            return _entry_skip(symbol, "cooldown")
         else:
             del cooldowns[symbol]
 
@@ -223,7 +234,7 @@ async def process_symbol(symbol: str, exec_, state: dict,
     if sym_auc_info and sym_auc_info.get("auc") is not None and sym_auc_info["auc"] < config.AUC_HALT_THRESHOLD:
         logger.info("%s: AUC=%.3f < %.2f over %d trades, skipping entry",
                     symbol, sym_auc_info["auc"], config.AUC_HALT_THRESHOLD, sym_auc_info["n"])
-        return _result("skip", symbol, reason="auc_low")
+        return _entry_skip(symbol, "auc_low")
 
     # ── Model staleness guard ──
     from monitoring import check_model_staleness
@@ -236,7 +247,7 @@ async def process_symbol(symbol: str, exec_, state: dict,
     # ── Fetch full data for signal generation ──
     data = await fetch_symbol_data(symbol, exec_, btc_df, macro_df, btc_enriched=btc_enriched)
     if data is None:
-        return _result("skip", symbol, reason="fetch_failed")
+        return _entry_skip(symbol, "fetch_failed")
     df_feat, all_feature_cols = data
 
     # Use saved feature cols from training
@@ -248,7 +259,7 @@ async def process_symbol(symbol: str, exec_, state: dict,
     if missing:
         logger.warning("%s: %d missing features, skipping", symbol, len(missing))
         del df_feat
-        return _result("skip", symbol, reason="missing_features")
+        return _entry_skip(symbol, "missing_features")
 
     X_last = df_feat.iloc[[-1]][feature_cols].astype(float)
     # Free large DataFrame — only last row and X_last needed from here
@@ -260,7 +271,7 @@ async def process_symbol(symbol: str, exec_, state: dict,
     if drift_alerts:
         logger.warning("%s: feature drift detected: %s", symbol, ", ".join(drift_alerts[:5]))
         if any("NaN" in a or "MISSING" in a or "Inf" in a for a in drift_alerts):
-            return _result("skip", symbol, reason="drift")  # skip trade on bad data
+            return _entry_skip(symbol, "drift")  # skip trade on bad data
 
     base_rate = md["base_rate"]
     models_dict = md.get("models", {})
@@ -274,12 +285,12 @@ async def process_symbol(symbol: str, exec_, state: dict,
     elif md.get("model") is not None:
         p = float(md["model"].predict_proba(X_last)[0][1])
     else:
-        return _result("skip", symbol, reason="no_model")
+        return _entry_skip(symbol, "no_model")
 
     # Guard: NaN prediction means all models failed or produced invalid output
     if np.isnan(p):
         logger.warning("%s: all models failed (NaN prediction), skipping", symbol)
-        return _result("skip", symbol, reason="nan_prediction")
+        return _entry_skip(symbol, "nan_prediction")
 
     # ── Signal filters (same as backtest) ──
     tau_in = base_rate + config.TAU_EDGE
@@ -292,13 +303,13 @@ async def process_symbol(symbol: str, exec_, state: dict,
 
     if no_trade_lo < p < no_trade_hi:
         logger.debug("%s: SKIP no-trade zone (%.3f < %.4f < %.3f)", symbol, no_trade_lo, p, no_trade_hi)
-        return _result("skip", symbol, reason="no_trade_zone")
+        return _entry_skip(symbol, "no_trade_zone")
     if adx_val is None or np.isnan(float(adx_val)) or float(adx_val) < config.MIN_ADX:
         logger.debug("%s: SKIP ADX too low (%.1f < %.1f)", symbol, adx_f, config.MIN_ADX)
-        return _result("skip", symbol, reason="ADX")
+        return _entry_skip(symbol, "ADX")
     if p < tau_in:
         logger.debug("%s: SKIP prob below threshold (%.4f < %.3f)", symbol, p, tau_in)
-        return _result("skip", symbol, reason="prob")
+        return _entry_skip(symbol, "prob")
 
     # ── Direction (EMA200 filter) ──
     curr_close = float(last["close"])
@@ -312,13 +323,13 @@ async def process_symbol(symbol: str, exec_, state: dict,
     # ── Equity & drawdown check ──
     if state["equity"] <= 0:
         logger.error("Equity depleted ($%.2f), no new trades", state["equity"])
-        return _result("skip", symbol, reason="equity_depleted")
+        return _entry_skip(symbol, "equity_depleted")
 
     peak_eq = state.get("peak_equity", state["equity"])
     dd_scale = compute_dd_scale(state["equity"], peak_eq)
     if dd_scale <= 0:
         logger.info("%s: trading halted (DD scale = 0)", symbol)
-        return _result("skip", symbol, reason="dd_halt")
+        return _entry_skip(symbol, "dd_halt")
 
     # ── Position sizing ──
     edge = (p - base_rate) / (1.0 - base_rate)
@@ -345,17 +356,19 @@ async def process_symbol(symbol: str, exec_, state: dict,
         bet_amt *= max(0.5, confidence_scale)
 
     if bet_amt < 10.0:
-        return _result("skip", symbol, reason="bet_small")
+        return _entry_skip(symbol, "bet_small")
 
     # ── Entry ──
     entry_atr = float(last["atr14"])
     if np.isnan(entry_atr) or entry_atr <= 0:
         logger.warning("%s: invalid ATR (%.4f), skipping entry", symbol, entry_atr)
-        return _result("skip", symbol, reason="invalid_atr")
+        return _entry_skip(symbol, "invalid_atr")
     ticker_price = float(last["close"])  # reference price before order
+    _t_entry = time.monotonic()
     result = await execute_entry(symbol, direction, bet_amt, exec_)
+    observe_entry_latency(time.monotonic() - _t_entry)
     if result is None:
-        return _result("skip", symbol, reason="entry_failed")
+        return _entry_skip(symbol, "entry_failed")
 
     entry_price = result["price"]
     qty = result["qty"]
@@ -386,6 +399,7 @@ async def process_symbol(symbol: str, exec_, state: dict,
         "current_vol_regime": _entry_vol_regime,
     }
     save_state(state)
+    update_open_positions(len(state["positions"]))
 
     # Slippage tracking
     expected_slip = config.SLIPPAGE_ALPHA * (entry_atr / entry_price)
