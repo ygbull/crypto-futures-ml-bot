@@ -1,0 +1,109 @@
+name: Weekly Training
+
+on:
+  repository_dispatch:
+    types: [weekly-train]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Training mode'
+        required: true
+        default: 'incremental'
+        type: choice
+        options:
+          - incremental
+          - full
+  schedule:
+    - cron: '0 4 * * 0'  # Sunday 4 AM UTC
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      EC2_USER: ubuntu
+      EC2_HOST: ${{ secrets.EC2_HOST }}
+      REMOTE_DIR: /home/ubuntu/crypto_trading
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/ec2.pem
+          chmod 600 ~/.ssh/ec2.pem
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+          cat >> ~/.ssh/config <<SSHEOF
+          Host ec2
+            HostName $EC2_HOST
+            User $EC2_USER
+            IdentityFile ~/.ssh/ec2.pem
+          SSHEOF
+
+      - name: Download prepared data
+        run: |
+          mkdir -p prepared/
+          rsync -avz -e "ssh -i ~/.ssh/ec2.pem" \
+            "$EC2_USER@$EC2_HOST:$REMOTE_DIR/prepared/" ./prepared/
+
+      - name: Download existing models
+        if: github.event.inputs.mode != 'full'
+        run: |
+          mkdir -p models/
+          rsync -avz -e "ssh -i ~/.ssh/ec2.pem" \
+            "$EC2_USER@$EC2_HOST:$REMOTE_DIR/models/" ./models/ || true
+
+      - name: Validate prepared data
+        run: python prepare.py --validate-only
+
+      - name: Train models
+        id: train
+        run: |
+          set +e
+          if [ "${{ github.event.inputs.mode }}" = "full" ]; then
+            python train.py --max-windows 30 --strict
+          else
+            python train.py --incremental --max-windows 30 --strict --incremental-strict
+          fi
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Deploy models
+        if: steps.train.outputs.exit_code == '0'
+        run: |
+          rsync -avz -e "ssh -i ~/.ssh/ec2.pem" \
+            --include='*.joblib' --include='*.meta.json' --include='best_params.json' --exclude='*' \
+            ./models/ "$EC2_USER@$EC2_HOST:$REMOTE_DIR/models/"
+          ssh -i ~/.ssh/ec2.pem "$EC2_USER@$EC2_HOST" \
+            "cd $REMOTE_DIR && docker compose restart trading-bot"
+
+      - name: Notify success
+        if: steps.train.outputs.exit_code == '0'
+        run: |
+          curl -sf -H "Content-Type: application/json" \
+            -d '{"content": "Weekly incremental training succeeded. Models deployed, bot restarted."}' \
+            "${{ secrets.DISCORD_WEBHOOK_URL }}"
+
+      - name: Notify incremental incompatible
+        if: steps.train.outputs.exit_code == '3'
+        run: |
+          curl -sf -H "Content-Type: application/json" \
+            -d '{"content": "Incremental training incompatible. Full retrain required -- run locally on Mac, then sync_models.sh."}' \
+            "${{ secrets.DISCORD_WEBHOOK_URL }}"
+
+      - name: Notify failure
+        if: steps.train.outputs.exit_code != '0' && steps.train.outputs.exit_code != '3'
+        run: |
+          curl -sf -H "Content-Type: application/json" \
+            -d "{\"content\": \"Weekly training FAILED (exit code ${{ steps.train.outputs.exit_code }}). Check GitHub Actions logs.\"}" \
+            "${{ secrets.DISCORD_WEBHOOK_URL }}"
