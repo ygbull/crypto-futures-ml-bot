@@ -1,6 +1,10 @@
 """Phase 1+2: Fetch data → Feature engineering → Labeling → Save prepared DataFrames."""
 
+import argparse
 import asyncio
+import os
+import sys
+
 import pandas as pd
 
 import config
@@ -157,6 +161,35 @@ def prepare_symbol(symbol, data, btc_df, macro_df,
     return fname
 
 
+def validate_prepared_data():
+    """Check all expected parquets exist, are fresh, and have enough rows."""
+    errors = []
+    now = pd.Timestamp.now("UTC")
+    expected = list(config.SYMBOLS)
+    if "BTC/USDT" not in expected:
+        expected.append("BTC/USDT")
+
+    for symbol in expected:
+        fname = symbol_to_filename(symbol)
+        pq_path = f"{PREPARED_DIR}/{fname}.parquet"
+        meta_path = f"{PREPARED_DIR}/{fname}_meta.json"
+        if not os.path.exists(pq_path):
+            errors.append(f"{symbol}: parquet missing")
+            continue
+        if not os.path.exists(meta_path):
+            errors.append(f"{symbol}: meta missing")
+            continue
+        ds = pd.read_parquet(pq_path, columns=["timestamp"])
+        if len(ds) < 100_000:
+            errors.append(f"{symbol}: only {len(ds)} rows (need >= 100,000)")
+        max_ts = pd.to_datetime(ds["timestamp"].max(), utc=True)
+        age_hours = (now - max_ts).total_seconds() / 3600
+        if age_hours > 48:
+            errors.append(f"{symbol}: data is {age_hours:.0f}h old (max 48h)")
+
+    return errors
+
+
 async def main():
     ensure_dir(PREPARED_DIR)
     exec_ = AsyncExecutor(
@@ -220,7 +253,23 @@ async def main():
             print("  ⚠️ BTC/USDT: could not prepare regime reference data", flush=True)
 
     print("\n✅ All preparation complete.", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--validate-only", action="store_true",
+                        help="Only validate existing prepared data "
+                             "(48h freshness may fail on copied/old data)")
+    _args = parser.parse_args()
+    if _args.validate_only:
+        errs = validate_prepared_data()
+        if errs:
+            for e in errs:
+                print(f"  FAIL: {e}")
+            sys.exit(1)
+        else:
+            print("All prepared data valid.")
+            sys.exit(0)
+    else:
+        sys.exit(asyncio.run(main()) or 0)

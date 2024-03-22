@@ -268,8 +268,520 @@ def test_incremental_compat_returns_models_when_match(tmp_path):
 
 
 def test_incremental_cli_flag():
-    """Verify train.py accepts --incremental flag."""
+    """Verify train.py accepts --incremental, --strict, --incremental-strict flags."""
     import train
     import inspect
     source = inspect.getsource(train.main)
     assert "incremental" in source, "main() must handle --incremental flag"
+    assert "--strict" in source, "main() must handle --strict flag"
+    assert "--incremental-strict" in source, "main() must handle --incremental-strict flag"
+
+
+# ---- _try_load_incremental tests ----
+
+
+def test_try_load_incremental_success(tmp_path):
+    """Compatible saved model returns (cols, models_list, None)."""
+    from train import _try_load_incremental
+
+    saved = {
+        "feature_cols": ["f1", "f2", "f3"],
+        "config_hash": "abc123",
+        "models_list": [{"cutoff_idx": 7000}, {"cutoff_idx": 8000}],
+    }
+    dump(saved, tmp_path / "model.joblib")
+
+    cols, models, reason = _try_load_incremental(
+        str(tmp_path / "model.joblib"),
+        available_cols=["f1", "f2", "f3", "f4", "f5"],
+        current_config_hash="abc123",
+    )
+    assert cols == ["f1", "f2", "f3"]
+    assert len(models) == 2
+    assert reason is None
+
+
+def test_try_load_incremental_missing_model(tmp_path):
+    """No .joblib file returns failure reason."""
+    from train import _try_load_incremental
+
+    cols, models, reason = _try_load_incremental(
+        str(tmp_path / "nonexistent.joblib"),
+        available_cols=["f1"],
+        current_config_hash="abc",
+    )
+    assert cols is None
+    assert models is None
+    assert "no existing model" in reason
+
+
+def test_try_load_incremental_config_mismatch(tmp_path):
+    """Config hash mismatch returns failure reason."""
+    from train import _try_load_incremental
+
+    saved = {
+        "feature_cols": ["f1", "f2"],
+        "config_hash": "old_hash",
+        "models_list": [{"cutoff_idx": 7000}],
+    }
+    dump(saved, tmp_path / "model.joblib")
+
+    cols, models, reason = _try_load_incremental(
+        str(tmp_path / "model.joblib"),
+        available_cols=["f1", "f2"],
+        current_config_hash="new_hash",
+    )
+    assert cols is None
+    assert "config hash" in reason
+
+
+def test_try_load_incremental_missing_cols(tmp_path):
+    """Saved cols not in available data returns failure reason."""
+    from train import _try_load_incremental
+
+    saved = {
+        "feature_cols": ["f1", "f2", "f3"],
+        "config_hash": "abc",
+        "models_list": [{"cutoff_idx": 7000}],
+    }
+    dump(saved, tmp_path / "model.joblib")
+
+    cols, models, reason = _try_load_incremental(
+        str(tmp_path / "model.joblib"),
+        available_cols=["f1", "f4"],  # f2, f3 missing
+        current_config_hash="abc",
+    )
+    assert cols is None
+    assert "missing" in reason
+
+
+def test_try_load_incremental_no_models_list(tmp_path):
+    """Model without models_list (old format) returns failure reason."""
+    from train import _try_load_incremental
+
+    saved = {
+        "feature_cols": ["f1", "f2"],
+        "config_hash": "abc",
+        "model": "some_model",  # old format, no models_list
+    }
+    dump(saved, tmp_path / "model.joblib")
+
+    cols, models, reason = _try_load_incremental(
+        str(tmp_path / "model.joblib"),
+        available_cols=["f1", "f2"],
+        current_config_hash="abc",
+    )
+    assert cols is None
+    assert "no models_list" in reason
+
+
+# ---- Feature selection lock tests ----
+
+
+def test_incremental_reuses_saved_feature_cols(tmp_path):
+    """Incremental mode must reuse saved feature_cols, not run select_features()."""
+    from unittest.mock import patch, MagicMock
+
+    feature_cols = ["f1", "f2", "f3"]
+    raw_feature_cols = ["f1", "f2", "f3", "f4", "f5"]
+    models_list = [{"cutoff_idx": 7000, "auc_val": 0.6}]
+
+    # Save a model with known feature_cols
+    saved_model = {
+        "feature_cols": feature_cols,
+        "config_hash": None,  # will be patched
+        "models_list": models_list,
+    }
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    dump(saved_model, model_dir / "TEST_USDT.joblib")
+
+    # Create prepared data
+    prep_dir = tmp_path / "prepared"
+    prep_dir.mkdir()
+    n = 1000
+    rng = np.random.RandomState(42)
+    ds = pd.DataFrame({
+        "timestamp": pd.date_range("2022-01-01", periods=n, freq="15min"),
+        "y": rng.randint(0, 2, n),
+        **{f: rng.randn(n) for f in raw_feature_cols},
+    })
+    ds.to_parquet(prep_dir / "TEST_USDT.parquet")
+    import json as _json
+    with open(prep_dir / "TEST_USDT_meta.json", "w") as f:
+        _json.dump({"feature_cols": raw_feature_cols}, f)
+
+    # Patch the saved model's config_hash to match
+    saved_model["config_hash"] = "fake_hash"
+    dump(saved_model, model_dir / "TEST_USDT.joblib")
+
+    with patch("training.worker.config") as mock_config, \
+         patch("training.worker._training_config_hash", return_value="fake_hash"), \
+         patch("training.worker.select_features") as mock_select, \
+         patch("training.worker.train_symbol_rolling") as mock_train, \
+         patch("training.worker.PREPARED_DIR", str(prep_dir)):
+
+        mock_config.MODEL_DIR = str(model_dir)
+        mock_config.ROLLING_RETRAIN = True
+
+        mock_train.return_value = {
+            "models_list": models_list,
+            "base_rate": 0.4,
+            "trained_at": "2026-01-01T00:00:00",
+            "feature_cols": feature_cols,
+            "config_hash": "fake_hash",
+        }
+
+        from training.worker import load_and_train as _lat
+        _lat("TEST/USDT", n_workers=1, incremental=True)
+
+        # select_features must NOT have been called
+        mock_select.assert_not_called()
+        # train_symbol_rolling must have been called with saved feature_cols
+        call_args = mock_train.call_args
+        assert call_args[0][2] == feature_cols  # 3rd positional arg = feature_cols
+
+
+def test_incremental_fallback_runs_feature_selection(tmp_path):
+    """When no saved model exists, incremental falls back to running select_features()."""
+    from unittest.mock import patch
+
+    raw_feature_cols = ["f1", "f2", "f3"]
+
+    # Create prepared data (no saved model)
+    prep_dir = tmp_path / "prepared"
+    prep_dir.mkdir()
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    n = 1000
+    rng = np.random.RandomState(42)
+    ds = pd.DataFrame({
+        "timestamp": pd.date_range("2022-01-01", periods=n, freq="15min"),
+        "y": rng.randint(0, 2, n),
+        **{f: rng.randn(n) for f in raw_feature_cols},
+    })
+    ds.to_parquet(prep_dir / "TEST_USDT.parquet")
+    import json as _json
+    with open(prep_dir / "TEST_USDT_meta.json", "w") as f:
+        _json.dump({"feature_cols": raw_feature_cols}, f)
+
+    with patch("training.worker.config") as mock_config, \
+         patch("training.worker._run_feature_selection", return_value=["f1", "f2"]) as mock_fs, \
+         patch("training.worker.train_symbol_rolling") as mock_train, \
+         patch("training.worker.PREPARED_DIR", str(prep_dir)):
+
+        mock_config.MODEL_DIR = str(model_dir)
+        mock_config.ROLLING_RETRAIN = True
+
+        mock_train.return_value = {
+            "models_list": [{"cutoff_idx": 7000, "auc_val": 0.6}],
+            "base_rate": 0.4,
+            "trained_at": "2026-01-01T00:00:00",
+            "feature_cols": ["f1", "f2"],
+            "config_hash": "hash",
+        }
+
+        from training.worker import load_and_train as _lat
+        _lat("TEST/USDT", n_workers=1, incremental=True)
+
+        # _run_feature_selection must have been called (fallback)
+        mock_fs.assert_called_once()
+
+
+# ---- IncrementalIncompatibleError tests ----
+
+
+def test_incremental_strict_raises_on_missing_model(tmp_path):
+    """--incremental-strict raises when no saved model exists."""
+    from train import IncrementalIncompatibleError
+    from unittest.mock import patch
+
+    prep_dir = tmp_path / "prepared"
+    prep_dir.mkdir()
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+
+    n = 1000
+    rng = np.random.RandomState(42)
+    ds = pd.DataFrame({
+        "timestamp": pd.date_range("2022-01-01", periods=n, freq="15min"),
+        "y": rng.randint(0, 2, n),
+        "f1": rng.randn(n),
+    })
+    ds.to_parquet(prep_dir / "TEST_USDT.parquet")
+    import json as _json
+    with open(prep_dir / "TEST_USDT_meta.json", "w") as f:
+        _json.dump({"feature_cols": ["f1"]}, f)
+
+    with patch("training.worker.config") as mock_config, \
+         patch("training.worker.PREPARED_DIR", str(prep_dir)):
+        mock_config.MODEL_DIR = str(model_dir)
+
+        from training.worker import load_and_train as _lat
+        with pytest.raises(IncrementalIncompatibleError) as exc_info:
+            _lat("TEST/USDT", incremental=True, incremental_strict=True)
+        assert "no existing model" in str(exc_info.value)
+
+
+def test_incremental_strict_raises_on_config_mismatch(tmp_path):
+    """--incremental-strict raises when config hash changed."""
+    from train import IncrementalIncompatibleError
+    from unittest.mock import patch
+
+    prep_dir = tmp_path / "prepared"
+    prep_dir.mkdir()
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+
+    saved = {
+        "feature_cols": ["f1"],
+        "config_hash": "old_hash",
+        "models_list": [{"cutoff_idx": 7000}],
+    }
+    dump(saved, model_dir / "TEST_USDT.joblib")
+
+    n = 1000
+    rng = np.random.RandomState(42)
+    ds = pd.DataFrame({
+        "timestamp": pd.date_range("2022-01-01", periods=n, freq="15min"),
+        "y": rng.randint(0, 2, n),
+        "f1": rng.randn(n),
+    })
+    ds.to_parquet(prep_dir / "TEST_USDT.parquet")
+    import json as _json
+    with open(prep_dir / "TEST_USDT_meta.json", "w") as f:
+        _json.dump({"feature_cols": ["f1"]}, f)
+
+    with patch("training.worker.config") as mock_config, \
+         patch("training.worker._training_config_hash", return_value="new_hash"), \
+         patch("training.worker.PREPARED_DIR", str(prep_dir)):
+        mock_config.MODEL_DIR = str(model_dir)
+
+        from training.worker import load_and_train as _lat
+        with pytest.raises(IncrementalIncompatibleError) as exc_info:
+            _lat("TEST/USDT", incremental=True, incremental_strict=True)
+        assert "config hash" in str(exc_info.value)
+
+
+def test_incremental_without_strict_falls_back(tmp_path):
+    """Without --incremental-strict, incompatibility falls back to full retrain."""
+    from unittest.mock import patch
+
+    prep_dir = tmp_path / "prepared"
+    prep_dir.mkdir()
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+
+    saved = {
+        "feature_cols": ["f1"],
+        "config_hash": "old_hash",
+        "models_list": [{"cutoff_idx": 7000}],
+    }
+    dump(saved, model_dir / "TEST_USDT.joblib")
+
+    n = 1000
+    rng = np.random.RandomState(42)
+    ds = pd.DataFrame({
+        "timestamp": pd.date_range("2022-01-01", periods=n, freq="15min"),
+        "y": rng.randint(0, 2, n),
+        "f1": rng.randn(n),
+    })
+    ds.to_parquet(prep_dir / "TEST_USDT.parquet")
+    import json as _json
+    with open(prep_dir / "TEST_USDT_meta.json", "w") as f:
+        _json.dump({"feature_cols": ["f1"]}, f)
+
+    with patch("training.worker.config") as mock_config, \
+         patch("training.worker._training_config_hash", return_value="new_hash"), \
+         patch("training.worker._run_feature_selection", return_value=["f1"]) as mock_fs, \
+         patch("training.worker.train_symbol_rolling") as mock_train, \
+         patch("training.worker.PREPARED_DIR", str(prep_dir)):
+
+        mock_config.MODEL_DIR = str(model_dir)
+        mock_config.ROLLING_RETRAIN = True
+
+        mock_train.return_value = {
+            "models_list": [{"cutoff_idx": 7000, "auc_val": 0.6}],
+            "base_rate": 0.4,
+            "trained_at": "2026-01-01T00:00:00",
+            "feature_cols": ["f1"],
+            "config_hash": "new_hash",
+        }
+
+        from training.worker import load_and_train as _lat
+        # Should NOT raise — falls back to full retrain
+        _lat("TEST/USDT", incremental=True, incremental_strict=False)
+        mock_fs.assert_called_once()
+
+
+# ---- Exit code tests ----
+
+
+def test_main_returns_0_on_success():
+    """All symbols succeed -> exit code 0."""
+    from unittest.mock import patch
+    from training.worker import main as _main
+
+    with patch("training.worker.load_and_train", return_value={"base_rate": 0.4}), \
+         patch("training.worker.config") as mock_config, \
+         patch("training.worker.PREPARED_DIR", "/tmp/prepared"), \
+         patch("training.worker.ensure_dir"), \
+         patch("sys.argv", ["train.py"]):
+        mock_config.SYMBOLS = ["SYM/USDT"]
+        mock_config.XGB_PARAMS = {"nthread": 2}
+        mock_config.ROLLING_RETRAIN = True
+        # Pretend prepared data exists
+        with patch("os.path.exists", return_value=True):
+            result = _main()
+    assert result == 0
+
+
+def test_main_returns_1_on_all_failures():
+    """All symbols fail -> exit code 1."""
+    from unittest.mock import patch
+    from training.worker import main as _main
+
+    def _fail(*a, **kw):
+        raise RuntimeError("boom")
+
+    with patch("training.worker.load_and_train", side_effect=_fail), \
+         patch("training.worker.config") as mock_config, \
+         patch("training.worker.PREPARED_DIR", "/tmp/prepared"), \
+         patch("training.worker.ensure_dir"), \
+         patch("sys.argv", ["train.py"]):
+        mock_config.SYMBOLS = ["SYM/USDT"]
+        mock_config.XGB_PARAMS = {"nthread": 2}
+        mock_config.ROLLING_RETRAIN = True
+        with patch("os.path.exists", return_value=True):
+            result = _main()
+    assert result == 1
+
+
+def test_main_returns_2_on_partial_with_strict():
+    """Some symbols fail with --strict -> exit code 2."""
+    from unittest.mock import patch
+    from training.worker import main as _main
+
+    call_count = [0]
+    def _partial(*a, **kw):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            return {"base_rate": 0.4}
+        raise RuntimeError("boom")
+
+    with patch("training.worker.load_and_train", side_effect=_partial), \
+         patch("training.worker.config") as mock_config, \
+         patch("training.worker.PREPARED_DIR", "/tmp/prepared"), \
+         patch("training.worker.ensure_dir"), \
+         patch("training.worker.mp") as mock_mp, \
+         patch("sys.argv", ["train.py", "--strict"]):
+        mock_config.SYMBOLS = ["SYM1/USDT", "SYM2/USDT"]
+        mock_config.XGB_PARAMS = {"nthread": 2}
+        mock_config.ROLLING_RETRAIN = True
+        mock_mp.cpu_count.return_value = 2  # force n_workers=1
+        with patch("os.path.exists", return_value=True):
+            result = _main()
+    assert result == 2
+
+
+def test_main_returns_0_on_partial_without_strict():
+    """Some symbols fail without --strict -> exit code 0 (backward compat)."""
+    from unittest.mock import patch
+    from training.worker import main as _main
+
+    call_count = [0]
+    def _partial(*a, **kw):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            return {"base_rate": 0.4}
+        raise RuntimeError("boom")
+
+    with patch("training.worker.load_and_train", side_effect=_partial), \
+         patch("training.worker.config") as mock_config, \
+         patch("training.worker.PREPARED_DIR", "/tmp/prepared"), \
+         patch("training.worker.ensure_dir"), \
+         patch("training.worker.mp") as mock_mp, \
+         patch("sys.argv", ["train.py"]):
+        mock_config.SYMBOLS = ["SYM1/USDT", "SYM2/USDT"]
+        mock_config.XGB_PARAMS = {"nthread": 2}
+        mock_config.ROLLING_RETRAIN = True
+        mock_mp.cpu_count.return_value = 2  # force n_workers=1
+        with patch("os.path.exists", return_value=True):
+            result = _main()
+    assert result == 0
+
+
+def test_main_returns_3_on_incompatible():
+    """IncrementalIncompatibleError -> exit code 3."""
+    from unittest.mock import patch
+    from training.worker import main as _main
+    from train import IncrementalIncompatibleError
+
+    def _incompat(*a, **kw):
+        raise IncrementalIncompatibleError("SYM/USDT", "config hash changed")
+
+    with patch("training.worker.load_and_train", side_effect=_incompat), \
+         patch("training.worker.config") as mock_config, \
+         patch("training.worker.PREPARED_DIR", "/tmp/prepared"), \
+         patch("training.worker.ensure_dir"), \
+         patch("sys.argv", ["train.py", "--incremental"]):
+        mock_config.SYMBOLS = ["SYM/USDT"]
+        mock_config.XGB_PARAMS = {"nthread": 2}
+        mock_config.ROLLING_RETRAIN = True
+        with patch("os.path.exists", return_value=True):
+            result = _main()
+    assert result == 3
+
+
+def test_status_3_dominates_other_failures():
+    """Status 3 (incompatible) dominates status 1/2 (failures)."""
+    from unittest.mock import patch
+    from training.worker import main as _main
+    from train import IncrementalIncompatibleError
+
+    call_count = [0]
+    def _mixed(*a, **kw):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            raise IncrementalIncompatibleError("SYM1/USDT", "config changed")
+        raise RuntimeError("boom")
+
+    with patch("training.worker.load_and_train", side_effect=_mixed), \
+         patch("training.worker.config") as mock_config, \
+         patch("training.worker.PREPARED_DIR", "/tmp/prepared"), \
+         patch("training.worker.ensure_dir"), \
+         patch("training.worker.mp") as mock_mp, \
+         patch("sys.argv", ["train.py", "--incremental", "--strict"]):
+        mock_config.SYMBOLS = ["SYM1/USDT", "SYM2/USDT"]
+        mock_config.XGB_PARAMS = {"nthread": 2}
+        mock_config.ROLLING_RETRAIN = True
+        mock_mp.cpu_count.return_value = 2  # force n_workers=1
+        with patch("os.path.exists", return_value=True):
+            result = _main()
+    assert result == 3
+
+
+# ---- _run_feature_selection test ----
+
+
+def test_run_feature_selection_strips_alt_data():
+    """_run_feature_selection strips ALT_DATA_FEATURES from the result."""
+    from unittest.mock import patch
+    from train import _run_feature_selection, ALT_DATA_FEATURES
+
+    all_cols = ["f1", "f2", "fear_greed", "defi_tvl_change_7d", "f3"]
+    rng = np.random.RandomState(42)
+    n = 100
+    ds = pd.DataFrame({
+        "y": rng.randint(0, 2, n),
+        **{c: rng.randn(n) for c in all_cols},
+    })
+
+    with patch("training.core.select_features", return_value=all_cols):
+        result = _run_feature_selection(ds, all_cols)
+
+    assert "fear_greed" not in result
+    assert "defi_tvl_change_7d" not in result
+    assert "f1" in result
+    assert "f2" in result
+    assert "f3" in result

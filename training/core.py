@@ -23,6 +23,14 @@ from utils import ensure_dir, symbol_to_filename, save_json
 PREPARED_DIR = config.PREPARED_DIR
 
 
+class IncrementalIncompatibleError(Exception):
+    """Raised when --incremental-strict is set but model is incompatible."""
+    def __init__(self, symbol: str, reason: str):
+        self.symbol = symbol
+        self.reason = reason
+        super().__init__(f"{symbol}: incremental incompatible — {reason}")
+
+
 def purge_and_embargo(train_idx: np.ndarray, val_start: int, H: int):
     purge_cut = max(0, val_start - H - 1)  # H+1 for TIME exit's +1 bar
     return train_idx[train_idx < purge_cut]
@@ -51,30 +59,41 @@ def _training_config_hash():
     return hashlib.md5(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
 
 
-def _check_incremental_compat(model_path, current_feature_cols, current_config_hash):
+def _try_load_incremental(model_path, available_cols, current_config_hash):
     """
-    Check saved model compatibility for incremental training.
-    Returns existing_models_list if compatible, None otherwise.
+    Try to load saved model for incremental training.
+    Returns (saved_feature_cols, models_list, None) on success,
+            (None, None, reason) on failure.
     """
     if not os.path.isfile(model_path):
-        print(f"  Incremental: no existing model, full train")
-        return None
+        return None, None, "no existing model"
     try:
         saved = load(model_path)
     except Exception:
-        print(f"  Incremental: failed to load existing model, full train")
-        return None
-    if saved.get("feature_cols", []) != current_feature_cols:
-        print(f"  Incremental: feature_cols changed, full retrain required")
-        return None
+        return None, None, "failed to load model"
+    saved_cols = saved.get("feature_cols", [])
+    if not saved_cols:
+        return None, None, "no feature_cols in saved model"
+    available_set = set(available_cols)
+    missing = [c for c in saved_cols if c not in available_set]
+    if missing:
+        return None, None, f"saved feature columns missing from data: {missing}"
     if saved.get("config_hash", "") != current_config_hash:
-        print(f"  Incremental: training config changed, full retrain required")
-        return None
+        return None, None, "config hash changed"
     if "models_list" not in saved:
-        print(f"  Incremental: no models_list in saved model, full train")
-        return None
-    print(f"  Incremental: loaded {len(saved['models_list'])} existing windows")
-    return saved["models_list"]
+        return None, None, "no models_list in saved model"
+    return saved_cols, saved["models_list"], None
+
+
+def _check_incremental_compat(model_path, current_feature_cols, current_config_hash):
+    """Backward-compatible wrapper. Prefer _try_load_incremental()."""
+    _, models_list, reason = _try_load_incremental(
+        model_path, current_feature_cols, current_config_hash)
+    if reason:
+        print(f"  Incremental: {reason}, full train")
+    else:
+        print(f"  Incremental: loaded {len(models_list)} existing windows")
+    return models_list
 
 
 def select_features(X, y, feature_cols):
@@ -130,6 +149,21 @@ def select_features(X, y, feature_cols):
 
     print(f"  Feature selection: {len(feature_cols)} -> {len(pruned)} (corr prune) -> {len(selected)} (importance, max {config.MAX_FEATURES_PER_MODEL}) [using pre-test data only]")
     return selected
+
+
+ALT_DATA_FEATURES = frozenset({
+    "fear_greed", "fear_greed_z", "fear_greed_change",
+    "defi_tvl_change_7d", "defi_tvl_z",
+    "hash_rate_roc_30d", "n_unique_addresses_roc_30d",
+})
+
+
+def _run_feature_selection(ds, raw_feature_cols):
+    """Run feature selection + strip alt-data features not available at inference."""
+    X_all = ds[raw_feature_cols].astype(float)
+    y_all = ds["y"].astype(int)
+    selected = select_features(X_all, y_all, raw_feature_cols)
+    return [c for c in selected if c not in ALT_DATA_FEATURES]
 
 
 def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,

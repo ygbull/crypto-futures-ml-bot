@@ -2,6 +2,8 @@
 from training import (
     purge_and_embargo, select_features, train_single_model,
     train_symbol_rolling, _training_config_hash, _check_incremental_compat,
+    _try_load_incremental, _run_feature_selection,
+    IncrementalIncompatibleError, ALT_DATA_FEATURES,
     load_and_train, train_symbol_static, main,
 )
 
@@ -24,4 +26,5 @@ from ensemble import (
 from utils import ensure_dir, symbol_to_filename, save_json
 
 if __name__ == "__main__":
-    main()
+    import sys
+    sys.exit(main() or 0)

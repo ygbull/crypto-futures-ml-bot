@@ -20,6 +20,9 @@ from training.core import (
     train_symbol_rolling,
     _training_config_hash,
     _check_incremental_compat,
+    _try_load_incremental,
+    _run_feature_selection,
+    IncrementalIncompatibleError,
 )
 
 PREPARED_DIR = config.PREPARED_DIR
@@ -64,7 +67,8 @@ def train_symbol_static(symbol, ds, feature_cols):
     }
 
 
-def load_and_train(symbol, n_workers=1, incremental=False, max_windows=None):
+def load_and_train(symbol, n_workers=1, incremental=False, max_windows=None,
+                   incremental_strict=False):
     """Load prepared data and train. Runs in subprocess -- reads from disk, no pickle overhead."""
     fname = symbol_to_filename(symbol)
     parquet_path = f"{PREPARED_DIR}/{fname}.parquet"
@@ -73,26 +77,26 @@ def load_and_train(symbol, n_workers=1, incremental=False, max_windows=None):
     ds = pd.read_parquet(parquet_path)
     with open(meta_path) as f:
         meta = json.load(f)
-    feature_cols = meta["feature_cols"]
+    raw_feature_cols = meta["feature_cols"]
 
-    # Feature selection
-    X_all = ds[feature_cols].astype(float)
-    y_all = ds["y"].astype(int)
-    feature_cols = select_features(X_all, y_all, feature_cols)
-
-    # Strip alt-data features that cause train/serve skew (not available at inference)
-    ALT_DATA_FEATURES = {"fear_greed", "fear_greed_z", "fear_greed_change",
-                         "defi_tvl_change_7d", "defi_tvl_z",
-                         "hash_rate_roc_30d", "n_unique_addresses_roc_30d"}
-    feature_cols = [c for c in feature_cols if c not in ALT_DATA_FEATURES]
-
-    # --- Incremental: load existing model and check compatibility ---
+    # --- Key: try incremental BEFORE feature selection ---
     existing_models_list = None
     if incremental:
-        model_path = f"{config.MODEL_DIR}/{symbol_to_filename(symbol)}.joblib"
-        existing_models_list = _check_incremental_compat(
-            model_path, feature_cols, _training_config_hash()
+        model_path = f"{config.MODEL_DIR}/{fname}.joblib"
+        saved_feature_cols, existing_models_list, reason = _try_load_incremental(
+            model_path, raw_feature_cols, _training_config_hash()
         )
+        if existing_models_list is not None:
+            feature_cols = saved_feature_cols
+            print(f"  Incremental: reusing {len(feature_cols)} saved features, "
+                  f"{len(existing_models_list)} existing windows")
+        else:
+            print(f"  Incremental: {reason}")
+            if incremental_strict:
+                raise IncrementalIncompatibleError(symbol, reason)
+            feature_cols = _run_feature_selection(ds, raw_feature_cols)
+    else:
+        feature_cols = _run_feature_selection(ds, raw_feature_cols)
 
     if config.ROLLING_RETRAIN:
         result = train_symbol_rolling(symbol, ds, feature_cols, n_workers=n_workers,
@@ -140,6 +144,10 @@ def main():
                         help="Only train new windows, reuse existing models")
     parser.add_argument("--max-windows", type=int, default=None,
                         help="Keep only the last N windows (for EC2 deployment)")
+    parser.add_argument("--strict", action="store_true",
+                        help="Return nonzero exit code on any per-symbol failure")
+    parser.add_argument("--incremental-strict", action="store_true",
+                        help="Fail instead of falling back to full retrain on incompatibility")
     args = parser.parse_args()
 
     ensure_dir(config.MODEL_DIR)
@@ -155,7 +163,7 @@ def main():
 
     if not symbols:
         print("❌ No prepared data found. Run: python prepare.py")
-        return
+        return 1
 
     _nthread = config.XGB_PARAMS.get("nthread", 2)
     n_workers = max(1, min(len(symbols), (mp.cpu_count() or 2) // max(2, _nthread)))
@@ -166,22 +174,49 @@ def main():
           f"nthread={_nthread}, mode={mode})")
     print(f"{'=' * 60}")
 
+    succeeded, failed, incompatible = [], [], []
+
     if n_workers == 1:
         for s in symbols:
             try:
                 load_and_train(s, n_workers=1, incremental=args.incremental,
-                              max_windows=args.max_windows)
+                              max_windows=args.max_windows,
+                              incremental_strict=args.incremental_strict)
+                succeeded.append(s)
+            except IncrementalIncompatibleError as e:
+                incompatible.append(s)
+                print(f"  ⚠️ {s}: {e}")
             except Exception as e:
-                print(f"❌ {s} failed: {e}")
+                failed.append(s)
+                print(f"  ❌ {s} failed: {e}")
             gc.collect()
     else:
         with ProcessPoolExecutor(max_workers=n_workers) as pool:
             futures = {s: pool.submit(load_and_train, s, n_workers,
-                                      args.incremental, args.max_windows) for s in symbols}
+                                      args.incremental, args.max_windows,
+                                      args.incremental_strict) for s in symbols}
             for s, future in futures.items():
                 try:
                     future.result()
+                    succeeded.append(s)
+                except IncrementalIncompatibleError as e:
+                    incompatible.append(s)
+                    print(f"  ⚠️ {s}: {e}")
                 except Exception as e:
-                    print(f"❌ {s} failed: {e}")
+                    failed.append(s)
+                    print(f"  ❌ {s} failed: {e}")
 
-    print("\n✅ All training complete.")
+    print(f"\nTraining complete: {len(succeeded)} ok, {len(failed)} failed, "
+          f"{len(incompatible)} incompatible")
+    if failed:
+        print(f"  Failed: {failed}")
+    if incompatible:
+        print(f"  Incompatible: {incompatible}")
+
+    if incompatible:
+        return 3
+    if failed and not succeeded:
+        return 1
+    if failed and succeeded:
+        return 2 if args.strict else 0
+    return 0

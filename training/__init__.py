@@ -7,5 +7,9 @@ from training.core import (
     train_symbol_rolling,
     _training_config_hash,
     _check_incremental_compat,
+    _try_load_incremental,
+    _run_feature_selection,
+    IncrementalIncompatibleError,
+    ALT_DATA_FEATURES,
 )
 from training.worker import load_and_train, train_symbol_static, main
