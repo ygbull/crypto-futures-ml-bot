@@ -88,21 +88,21 @@ jobs:
             "cd $REMOTE_DIR && docker compose restart trading-bot"
 
       - name: Notify success
-        if: steps.train.outputs.exit_code == '0'
+        if: steps.train.outputs.exit_code == '0' && secrets.DISCORD_WEBHOOK_URL != ''
         run: |
           curl -sf -H "Content-Type: application/json" \
             -d '{"content": "Weekly incremental training succeeded. Models deployed, bot restarted."}' \
             "${{ secrets.DISCORD_WEBHOOK_URL }}"
 
       - name: Notify incremental incompatible
-        if: steps.train.outputs.exit_code == '3'
+        if: steps.train.outputs.exit_code == '3' && secrets.DISCORD_WEBHOOK_URL != ''
         run: |
           curl -sf -H "Content-Type: application/json" \
             -d '{"content": "Incremental training incompatible. Full retrain required -- run locally on Mac, then sync_models.sh."}' \
             "${{ secrets.DISCORD_WEBHOOK_URL }}"
 
       - name: Notify failure
-        if: steps.train.outputs.exit_code != '0' && steps.train.outputs.exit_code != '3'
+        if: steps.train.outputs.exit_code != '0' && steps.train.outputs.exit_code != '3' && secrets.DISCORD_WEBHOOK_URL != ''
         run: |
           curl -sf -H "Content-Type: application/json" \
             -d "{\"content\": \"Weekly training FAILED (exit code ${{ steps.train.outputs.exit_code }}). Check GitHub Actions logs.\"}" \
