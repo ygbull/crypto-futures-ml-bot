@@ -13,8 +13,6 @@ on:
         options:
           - incremental
           - full
-  schedule:
-    - cron: '0 4 * * 0'  # Sunday 4 AM UTC
 
 jobs:
   train:
@@ -44,12 +42,6 @@ jobs:
           echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/ec2.pem
           chmod 600 ~/.ssh/ec2.pem
           ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
-          cat >> ~/.ssh/config <<SSHEOF
-          Host ec2
-            HostName $EC2_HOST
-            User $EC2_USER
-            IdentityFile ~/.ssh/ec2.pem
-          SSHEOF
 
       - name: Download prepared data
         run: |

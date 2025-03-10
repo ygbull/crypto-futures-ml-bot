@@ -7,6 +7,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$SCRIPT_DIR"
 
+# Prevent concurrent runs (manual trigger while cron is running)
+LOCKFILE="/tmp/weekly_prepare.lock"
+exec 200>"$LOCKFILE"
+flock -n 200 || { echo "Already running, exiting."; exit 0; }
+
 # shellcheck source=/dev/null
 source .env.cron
 
