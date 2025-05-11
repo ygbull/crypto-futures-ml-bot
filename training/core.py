@@ -200,7 +200,9 @@ def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
     # --- Incremental mode: reuse existing windows ---
     if existing_models_list:
         existing_cutoffs = {m["cutoff_idx"] for m in existing_models_list}
-        new_points = [c for c in retrain_points if c not in existing_cutoffs]
+        max_existing = max(existing_cutoffs)
+        # Only train windows AFTER the last existing cutoff (not pruned old ones)
+        new_points = [c for c in retrain_points if c > max_existing]
         if not new_points:
             print(f"  Incremental: all {len(retrain_points)} windows exist, nothing to train")
             # Return existing result with updated metadata

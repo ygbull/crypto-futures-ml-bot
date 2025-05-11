@@ -205,6 +205,53 @@ def test_incremental_trains_only_new_windows(tmp_path):
                result_short["models_list"][i]["cutoff_idx"]
 
 
+def test_incremental_after_pruning_only_trains_forward(tmp_path):
+    """
+    After --max-windows pruning, incremental must only train windows AFTER the
+    last existing cutoff, NOT re-train previously pruned old windows.
+    """
+    from train import train_symbol_rolling
+    from unittest.mock import patch
+
+    # Create a full training result with many windows
+    n = config.MIN_TRAIN_BARS + config.VAL_BARS + config.RETRAIN_PERIOD * 5 + config.H + 100
+    rng = np.random.RandomState(42)
+    feature_cols = [f"f{i}" for i in range(10)]
+    prices = 100.0 + np.cumsum(rng.normal(0, 0.1, n))
+    prices = np.maximum(prices, 10.0)
+    ds = pd.DataFrame({
+        "timestamp": pd.date_range("2022-01-01", periods=n, freq="15min"),
+        "open": prices, "high": prices + 1, "low": prices - 1,
+        "close": prices, "volume": rng.uniform(100, 1000, n),
+        "atr14": np.full(n, 2.0), "adx14": rng.uniform(15, 40, n),
+        "ema200": prices - 5.0, "vol_regime_pct": np.full(n, 0.5),
+        "y": rng.randint(0, 2, n),
+        **{f: rng.randn(n) for f in feature_cols},
+    })
+
+    # Full train
+    result_full = train_symbol_rolling("TEST/USDT", ds, feature_cols)
+    all_windows = result_full["models_list"]
+    assert len(all_windows) >= 4, f"Need at least 4 windows, got {len(all_windows)}"
+
+    # Simulate --max-windows pruning: keep only last 2 windows
+    pruned = all_windows[-2:]
+    max_existing_cutoff = max(m["cutoff_idx"] for m in pruned)
+
+    # Incremental on same data: should train 0 new windows
+    # (all remaining cutoffs are BEFORE the pruned windows, not after)
+    with patch('training.core.ensemble_train') as mock_train:
+        result_incr = train_symbol_rolling(
+            "TEST/USDT", ds, feature_cols,
+            existing_models_list=pruned,
+        )
+        assert mock_train.call_count == 0, (
+            f"Pruned old windows should NOT be re-trained; "
+            f"got {mock_train.call_count} training calls"
+        )
+    assert len(result_incr["models_list"]) == 2
+
+
 def test_incremental_detects_feature_col_mismatch(tmp_path):
     """Feature col mismatch must force full retrain."""
     from train import _check_incremental_compat
