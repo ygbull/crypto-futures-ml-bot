@@ -23,6 +23,7 @@ jobs:
       EC2_HOST: ${{ secrets.EC2_HOST }}
       REMOTE_DIR: /home/ubuntu/crypto_trading
       DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+      PYTHONUNBUFFERED: '1'
 
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +31,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: '3.12'
           cache: 'pip'
 
       - name: Install dependencies
