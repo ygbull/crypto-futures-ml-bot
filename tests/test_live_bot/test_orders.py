@@ -450,3 +450,117 @@ async def test_entry_exception_before_order_placement_no_cancel():
 
     assert result is None
     mock_exchange.cancel_order.assert_not_awaited()
+
+
+# ── Bug Fix: entry_fee tracking in execute_entry return dict ──
+
+@pytest.mark.asyncio
+async def test_entry_full_limit_returns_maker_fee():
+    """Full limit fill must return entry_fee == FEE_MAKER."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={"id": "order1"})
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "status": "closed", "filled": 0.01, "average": 49990.0,
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is not None
+    assert result["entry_fee"] == config.FEE_MAKER
+
+
+@pytest.mark.asyncio
+async def test_entry_full_market_returns_taker_fee():
+    """Full market fallback must return entry_fee == FEE_TAKER."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(side_effect=[
+        {"id": "order1"},
+        {"average": 50100.0, "filled": 0.01},
+    ])
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "status": "expired", "filled": 0, "average": None,
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is not None
+    assert result["entry_fee"] == config.FEE_TAKER
+
+
+@pytest.mark.asyncio
+async def test_entry_blended_fill_returns_weighted_fee():
+    """Partial limit + market remainder returns qty-weighted blended fee."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(side_effect=[
+        {"id": "order1"},
+        {"average": 50100.0, "filled": 0.004},
+    ])
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    mock_exchange.fetch_order = AsyncMock(side_effect=[
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "canceled", "filled": 0.006, "average": 49990.0},
+    ])
+    mock_exchange.cancel_order = AsyncMock()
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is not None
+    expected_fee = (0.006 * config.FEE_MAKER + 0.004 * config.FEE_TAKER) / 0.01
+    assert abs(result["entry_fee"] - expected_fee) < 1e-10
+
+
+@pytest.mark.asyncio
+async def test_entry_dry_run_returns_maker_fee():
+    """DRY_RUN entry returns entry_fee == FEE_MAKER."""
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = True
+    try:
+        result = await live_bot.execute_entry("BTC/USDT", 1, 500.0, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is not None
+    assert result["entry_fee"] == config.FEE_MAKER

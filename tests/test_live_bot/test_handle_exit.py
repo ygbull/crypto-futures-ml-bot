@@ -430,3 +430,87 @@ def test_crash_recovery_zero_fill_needs_batch_save():
     assert pos.get("_exit_failures") == 1, "_exit_failures must be incremented"
     assert mock_save.call_count == 0, \
         "_handle_exit_result must NOT call save_state on zero_fill (batch save covers this)"
+
+
+# ── Bug Fix: _handle_exit_result uses per-position entry_fee ──
+
+def test_handle_exit_uses_position_entry_fee():
+    """P&L must use position's entry_fee (taker) instead of config.FEE_ENTRY (maker)."""
+    pos_taker = _make_pos(entry_price=50000.0, qty=1.0, bet_amt=50000.0, direction=1)
+    pos_taker["entry_fee"] = config.FEE_TAKER
+    state_taker = _make_state(pos=pos_taker)
+    init_eq_taker = state_taker["equity"]
+
+    pos_maker = _make_pos(entry_price=50000.0, qty=1.0, bet_amt=50000.0, direction=1)
+    pos_maker["entry_fee"] = config.FEE_MAKER
+    state_maker = _make_state(pos=pos_maker)
+    init_eq_maker = state_maker["equity"]
+
+    result = {"price": 51000.0, "filled": 1.0}
+
+    with patch("live.exit.save_state"), \
+         patch("live.exit.log_trade"), \
+         patch("monitoring.record_prediction"):
+        live_bot._handle_exit_result(result, "BTC/USDT", pos_taker, state_taker, "WS_TP", 8, "WS")
+        live_bot._handle_exit_result(result, "BTC/USDT", pos_maker, state_maker, "WS_TP", 8, "WS")
+
+    pnl_taker = state_taker["equity"] - init_eq_taker
+    pnl_maker = state_maker["equity"] - init_eq_maker
+    fee_diff = config.FEE_TAKER - config.FEE_MAKER  # 0.0003
+    assert abs((pnl_maker - pnl_taker) - fee_diff * 50000.0) < 0.01
+
+
+def test_handle_exit_defaults_to_config_fee_when_missing():
+    """Position without entry_fee key falls back to config.FEE_ENTRY (backward compat)."""
+    pos = _make_pos(entry_price=50000.0, qty=1.0, bet_amt=50000.0, direction=1)
+    assert "entry_fee" not in pos
+    state = _make_state(pos=pos)
+    init_eq = state["equity"]
+    result = {"price": 51000.0, "filled": 1.0}
+
+    with patch("live.exit.save_state"), \
+         patch("live.exit.log_trade"), \
+         patch("monitoring.record_prediction"):
+        live_bot._handle_exit_result(result, "BTC/USDT", pos, state, "WS_TP", 8, "WS")
+
+    pnl = state["equity"] - init_eq
+    gross_r = (51000.0 / 50000.0) - 1.0
+    expected_net_r = gross_r - (config.FEE_ENTRY + config.FEE_EXIT)
+    bars_held = 8
+    n_settlements = (bars_held * config.BAR_MINUTES) / 480.0
+    expected_net_r -= n_settlements * 0.0001  # direction=1 long
+    expected_pnl = 50000.0 * expected_net_r
+    assert abs(pnl - expected_pnl) < 1.0
+
+
+@pytest.mark.asyncio
+async def test_adl_ghost_uses_position_entry_fee():
+    """_check_adl_ghost P&L must use per-position entry_fee, not config.FEE_ENTRY."""
+    pos = _make_pos(entry_price=50000.0, qty=1.0, bet_amt=50000.0, direction=1)
+    pos["entry_fee"] = config.FEE_TAKER  # market fill
+    pos["_exit_failures"] = 3
+    state = _make_state(pos=pos)
+    init_eq = state["equity"]
+
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_positions = AsyncMock(return_value=[])  # ghost: not on exchange
+    mock_exchange.fetch_my_trades = AsyncMock(return_value=[
+        {"price": 51000.0, "amount": 1.0}
+    ])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    with patch("live.exit.save_state"), \
+         patch("live.exit.log_trade"), \
+         patch("live.exit.notify", new_callable=AsyncMock), \
+         patch("monitoring.record_prediction"):
+        is_ghost = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
+
+    assert is_ghost is True
+    pnl = state["equity"] - init_eq
+    gross_r = (51000.0 / 50000.0) - 1.0
+    # Must use FEE_TAKER, not FEE_ENTRY (FEE_MAKER)
+    expected_net_r = gross_r - (config.FEE_TAKER + config.FEE_EXIT)
+    expected_pnl = 50000.0 * expected_net_r
+    # Allow some tolerance for funding cost
+    assert abs(pnl - expected_pnl) < 5.0

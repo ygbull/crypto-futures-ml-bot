@@ -71,8 +71,10 @@ async def reconcile_exchange_positions(state, exec_):
         return
 
     # Cancel any orphaned open orders from prior crash
+    _still_failed_cancels = []
     try:
         open_orders = await exec_.exchange.fetch_open_orders()
+        failed_cancels = []
         for oo in open_orders:
             sym = oo.get("symbol", "")
             oid = oo.get("id", "")
@@ -82,10 +84,28 @@ async def reconcile_exchange_positions(state, exec_):
                 await notify(f"RECONCILE: Cancelled orphaned order {oid} for {sym}")
             except Exception as cancel_err:
                 logger.error("RECONCILE: Failed to cancel order %s for %s: %s", oid, sym, cancel_err)
+                failed_cancels.append((oid, sym))
+
+        # Retry failed cancels once (transient network errors)
+        if failed_cancels:
+            await asyncio.sleep(1)
+            for oid, sym in failed_cancels:
+                try:
+                    await exec_.exchange.cancel_order(oid, sym)
+                    logger.warning("RECONCILE: Retry-cancelled order %s for %s", oid, sym)
+                    await notify(f"RECONCILE: Retry-cancelled orphaned order {oid} for {sym}")
+                except Exception as retry_err:
+                    logger.error("RECONCILE: Retry cancel failed for %s/%s: %s", oid, sym, retry_err)
+                    _still_failed_cancels.append((oid, sym))
     except Exception as e:
         logger.error("RECONCILE: Could not fetch open orders, aborting: %s", e)
         await notify(f"CRITICAL: Could not fetch open orders, aborting: {e}")
         raise RuntimeError(f"Could not fetch open orders: {e}") from e
+
+    if _still_failed_cancels:
+        ids = ", ".join(f"{oid}@{sym}" for oid, sym in _still_failed_cancels)
+        await notify(f"CRITICAL: Could not cancel orphaned orders, aborting: {ids}")
+        raise RuntimeError(f"Could not cancel orphaned orders: {ids}")
 
     positions = state.get("positions", {})
     try:
@@ -142,7 +162,8 @@ async def reconcile_exchange_positions(state, exec_):
             d = pos["direction"]
             gross_r = (actual_exit / pos["entry_price"] - 1.0) if d == 1 else \
                       (pos["entry_price"] - actual_exit) / pos["entry_price"]
-            net_r = gross_r - (config.FEE_ENTRY + config.FEE_EXIT)
+            entry_fee = pos.get("entry_fee", config.FEE_ENTRY)
+            net_r = gross_r - (entry_fee + config.FEE_EXIT)
 
             # Funding costs (same as WS/polling/crash recovery)
             bars_held = _compute_bars_held(pos)

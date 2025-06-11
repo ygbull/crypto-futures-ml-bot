@@ -1,5 +1,8 @@
 """Tests for process_symbol: entry logic, portfolio constraints, signal filters, fetch_symbol_data."""
 import inspect
+from datetime import datetime, timedelta, timezone
+
+import pandas as pd
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -306,3 +309,157 @@ def test_fetch_symbol_data_does_not_mutate_state():
     assert "positions[" not in source, "fetch_symbol_data must not access positions"
     assert "save_state" not in source, "fetch_symbol_data must not call save_state"
     assert "equity" not in source, "fetch_symbol_data must not reference equity"
+
+
+# ── Bug Fix: drop incomplete (current) bar before feature computation ──
+
+@pytest.mark.asyncio
+async def test_fetch_symbol_data_drops_incomplete_bar():
+    """Incomplete current bar must be dropped before add_features — behavioral test."""
+    now = datetime.now(timezone.utc)
+    bar_period = timedelta(minutes=config.BAR_MINUTES)
+    # 11 bars: last one is incomplete (5 min old vs 15 min period)
+    timestamps = [now - bar_period * (10 - i) for i in range(10)]
+    timestamps.append(now - timedelta(minutes=5))  # incomplete
+    df_ohlcv = pd.DataFrame({
+        "timestamp": timestamps,
+        "open": [100.0] * 11, "high": [101.0] * 11,
+        "low": [99.0] * 11, "close": [100.5] * 11,
+        "volume": [1000.0] * 11,
+    })
+
+    mock_exec = MagicMock()
+    mock_exec.fetch_ohlcv_full = AsyncMock(return_value=df_ohlcv)
+    mock_exec.fetch_funding_rates = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_open_interest = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_cross_exchange_ohlcv = AsyncMock(return_value={})
+    mock_exec.fetch_taker_volume = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_long_short_ratio = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_dvol = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_liquidation_bars = AsyncMock(return_value=pd.DataFrame())
+
+    btc_df = pd.DataFrame({
+        "timestamp": timestamps[:10], "open": [50000.0] * 10,
+        "high": [50100.0] * 10, "low": [49900.0] * 10,
+        "close": [50050.0] * 10, "volume": [5000.0] * 10,
+    })
+
+    # Patch LIVE_OHLCV_LIMIT so the 11-row frame passes the length check
+    orig_limit = config.LIVE_OHLCV_LIMIT
+    config.LIVE_OHLCV_LIMIT = 20
+    try:
+        with patch("live.data_fetch.add_features") as mock_add_feat:
+            mock_add_feat.return_value = (pd.DataFrame({"timestamp": timestamps[:10]}), ["feat1"])
+            result = await live_bot.fetch_symbol_data("SOL/USDT", mock_exec, btc_df)
+    finally:
+        config.LIVE_OHLCV_LIMIT = orig_limit
+
+    # add_features should receive 10 rows (incomplete bar dropped), not 11
+    called_df = mock_add_feat.call_args[0][0]
+    assert len(called_df) == 10, f"Incomplete bar not dropped: got {len(called_df)} rows"
+
+
+@pytest.mark.asyncio
+async def test_fetch_symbol_data_keeps_complete_bar():
+    """Complete bar (age >= BAR_MINUTES) must NOT be dropped."""
+    now = datetime.now(timezone.utc)
+    bar_period = timedelta(minutes=config.BAR_MINUTES)
+    timestamps = [now - bar_period * (10 - i) for i in range(10)]
+    timestamps.append(now - bar_period)  # exactly one bar period ago = complete
+    df_ohlcv = pd.DataFrame({
+        "timestamp": timestamps,
+        "open": [100.0] * 11, "high": [101.0] * 11,
+        "low": [99.0] * 11, "close": [100.5] * 11,
+        "volume": [1000.0] * 11,
+    })
+
+    mock_exec = MagicMock()
+    mock_exec.fetch_ohlcv_full = AsyncMock(return_value=df_ohlcv)
+    mock_exec.fetch_funding_rates = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_open_interest = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_cross_exchange_ohlcv = AsyncMock(return_value={})
+    mock_exec.fetch_taker_volume = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_long_short_ratio = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_dvol = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_liquidation_bars = AsyncMock(return_value=pd.DataFrame())
+
+    btc_df = pd.DataFrame({
+        "timestamp": timestamps, "open": [50000.0] * 11,
+        "high": [50100.0] * 11, "low": [49900.0] * 11,
+        "close": [50050.0] * 11, "volume": [5000.0] * 11,
+    })
+
+    orig_limit = config.LIVE_OHLCV_LIMIT
+    config.LIVE_OHLCV_LIMIT = 20
+    try:
+        with patch("live.data_fetch.add_features") as mock_add_feat:
+            mock_add_feat.return_value = (pd.DataFrame({"timestamp": timestamps}), ["feat1"])
+            result = await live_bot.fetch_symbol_data("SOL/USDT", mock_exec, btc_df)
+    finally:
+        config.LIVE_OHLCV_LIMIT = orig_limit
+
+    called_df = mock_add_feat.call_args[0][0]
+    assert len(called_df) == 11, f"Complete bar wrongly dropped: got {len(called_df)} rows"
+
+
+@pytest.mark.asyncio
+async def test_fetch_symbol_data_drops_incomplete_htf_bars():
+    """HTF (1h/4h) incomplete bars must also be dropped before add_features."""
+    now = datetime.now(timezone.utc)
+    bar_period = timedelta(minutes=config.BAR_MINUTES)
+
+    # Primary OHLCV: all complete
+    timestamps = [now - bar_period * (10 - i) for i in range(10)]
+    timestamps.append(now - bar_period)  # complete
+    df_ohlcv = pd.DataFrame({
+        "timestamp": timestamps,
+        "open": [100.0] * 11, "high": [101.0] * 11,
+        "low": [99.0] * 11, "close": [100.5] * 11,
+        "volume": [1000.0] * 11,
+    })
+
+    # HTF 1h: last bar is incomplete (30 min old, but 1h bar = 60 min)
+    htf_1h_timestamps = [now - timedelta(hours=h) for h in range(5, 0, -1)]
+    htf_1h_timestamps.append(now - timedelta(minutes=30))  # incomplete 1h bar
+    htf_1h = pd.DataFrame({
+        "timestamp": htf_1h_timestamps,
+        "open": [100.0] * 6, "high": [101.0] * 6,
+        "low": [99.0] * 6, "close": [100.5] * 6,
+        "volume": [1000.0] * 6,
+    })
+
+    mock_exec = MagicMock()
+    mock_exec.fetch_ohlcv_full = AsyncMock(side_effect=[
+        df_ohlcv,        # primary
+        htf_1h,          # HTF 1h (has incomplete bar)
+        pd.DataFrame(),  # HTF 4h (empty)
+    ])
+    mock_exec.fetch_funding_rates = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_open_interest = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_cross_exchange_ohlcv = AsyncMock(return_value={})
+    mock_exec.fetch_taker_volume = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_long_short_ratio = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_dvol = AsyncMock(return_value=pd.DataFrame())
+    mock_exec.fetch_liquidation_bars = AsyncMock(return_value=pd.DataFrame())
+
+    btc_df = pd.DataFrame({
+        "timestamp": timestamps, "open": [50000.0] * 11,
+        "high": [50100.0] * 11, "low": [49900.0] * 11,
+        "close": [50050.0] * 11, "volume": [5000.0] * 11,
+    })
+
+    orig_limit = config.LIVE_OHLCV_LIMIT
+    config.LIVE_OHLCV_LIMIT = 20
+    try:
+        with patch("live.data_fetch.add_features") as mock_add_feat:
+            mock_add_feat.return_value = (pd.DataFrame({"timestamp": timestamps}), ["feat1"])
+            result = await live_bot.fetch_symbol_data("SOL/USDT", mock_exec, btc_df)
+    finally:
+        config.LIVE_OHLCV_LIMIT = orig_limit
+
+    # Check htf_dfs kwarg passed to add_features
+    _, kwargs = mock_add_feat.call_args
+    htf_dfs_arg = kwargs.get("htf_dfs", {})
+    if "1h" in htf_dfs_arg:
+        assert len(htf_dfs_arg["1h"]) == 5, \
+            f"HTF 1h incomplete bar not dropped: got {len(htf_dfs_arg['1h'])} rows"

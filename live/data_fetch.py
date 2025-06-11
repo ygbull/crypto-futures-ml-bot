@@ -9,6 +9,20 @@ from features import add_features
 
 logger = logging.getLogger("bot.data")
 
+_TF_MINUTES = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440}
+
+
+def _drop_incomplete_bar(df: pd.DataFrame, tf: str) -> pd.DataFrame:
+    """Drop the last bar if it is still forming (age < bar period)."""
+    if df.empty or len(df) < 2:
+        return df
+    bar_minutes = _TF_MINUTES.get(tf, config.BAR_MINUTES)
+    last_ts = pd.Timestamp(df.iloc[-1]["timestamp"])
+    age_s = (datetime.now(timezone.utc) - last_ts.to_pydatetime().replace(tzinfo=timezone.utc)).total_seconds()
+    if age_s < bar_minutes * 60:
+        return df.iloc[:-1].reset_index(drop=True)
+    return df
+
 
 async def _live_safe_fetch(coro, label, fallback=None, timeout=30):
     """Fetch with timeout and fallback. Matches prepare.py:_safe_fetch pattern."""
@@ -22,6 +36,7 @@ async def _live_safe_fetch(coro, label, fallback=None, timeout=30):
 async def fetch_symbol_data(symbol: str, exec_, btc_df: pd.DataFrame, macro_df: pd.DataFrame = None, btc_enriched: pd.DataFrame = None):
     """Fetch all data needed for feature computation (same as training)."""
     df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.LIVE_OHLCV_LIMIT)
+    df = _drop_incomplete_bar(df, config.TIMEFRAME)
     if df.empty or len(df) < config.LIVE_OHLCV_LIMIT // 2:
         return None
 
@@ -55,9 +70,11 @@ async def fetch_symbol_data(symbol: str, exec_, btc_df: pd.DataFrame, macro_df: 
         )
         for tf in config.HTF_TIMEFRAMES
     ])
-    # Filter out empty HTF results so features.py takes the else branch for missing TFs
-    htf_dfs = {tf: df_htf for tf, df_htf in zip(config.HTF_TIMEFRAMES, htf_results)
-               if df_htf is not None and not df_htf.empty}
+    # Filter out empty HTF results and drop incomplete bars
+    htf_dfs = {}
+    for tf, df_htf in zip(config.HTF_TIMEFRAMES, htf_results):
+        if df_htf is not None and not df_htf.empty:
+            htf_dfs[tf] = _drop_incomplete_bar(df_htf, tf)
 
     btc_input = btc_df if symbol != "BTC/USDT" else None
     btc_enr_input = btc_enriched if symbol != "BTC/USDT" else None

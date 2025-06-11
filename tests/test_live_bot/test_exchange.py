@@ -345,3 +345,154 @@ async def test_reconcile_skips_in_dry_run():
 
     mock_exchange.fetch_open_orders.assert_not_awaited()
     mock_exchange.fetch_positions.assert_not_awaited()
+
+
+# ── Bug Fix: cancel_order failures must abort startup ──
+
+@pytest.mark.asyncio
+async def test_reconcile_aborts_when_cancel_order_fails_twice():
+    """If cancel_order fails on both attempts, startup must abort with RuntimeError."""
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_open_orders = AsyncMock(return_value=[
+        {"id": "order1", "symbol": "BTC/USDT"},
+        {"id": "order2", "symbol": "SOL/USDT"},
+    ])
+    mock_exchange.cancel_order = AsyncMock(side_effect=Exception("exchange error"))
+    mock_exchange.fetch_positions = AsyncMock(return_value=[])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    state = {"positions": {}, "equity": 10000.0}
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.exchange.notify", new_callable=AsyncMock), \
+             patch("asyncio.sleep", new_callable=AsyncMock), \
+             pytest.raises(RuntimeError, match="Could not cancel orphaned orders"):
+            await live_bot.reconcile_exchange_positions(state, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    # Both orders attempted twice (initial + retry)
+    assert mock_exchange.cancel_order.call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_reconcile_retries_failed_cancel_and_succeeds():
+    """cancel_order fails first time but succeeds on retry — no abort."""
+    call_count = {"n": 0}
+    async def cancel_side_effect(oid, sym):
+        call_count["n"] += 1
+        if call_count["n"] <= 2:  # first 2 calls fail (initial attempts)
+            raise Exception("transient error")
+
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_open_orders = AsyncMock(return_value=[
+        {"id": "order1", "symbol": "BTC/USDT"},
+        {"id": "order2", "symbol": "SOL/USDT"},
+    ])
+    mock_exchange.cancel_order = AsyncMock(side_effect=cancel_side_effect)
+    mock_exchange.fetch_positions = AsyncMock(return_value=[])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    state = {"positions": {}, "equity": 10000.0}
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.exchange.notify", new_callable=AsyncMock), \
+             patch("live.exchange.save_state"), \
+             patch("asyncio.sleep", new_callable=AsyncMock):
+            await live_bot.reconcile_exchange_positions(state, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert mock_exchange.cancel_order.call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_reconcile_mixed_cancel_success_and_failure():
+    """One order cancels OK, another fails both times — abort mentions only failed one."""
+    async def cancel_side_effect(oid, sym):
+        if oid == "order2":
+            raise Exception("persistent error")
+
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_open_orders = AsyncMock(return_value=[
+        {"id": "order1", "symbol": "BTC/USDT"},
+        {"id": "order2", "symbol": "SOL/USDT"},
+    ])
+    mock_exchange.cancel_order = AsyncMock(side_effect=cancel_side_effect)
+    mock_exchange.fetch_positions = AsyncMock(return_value=[])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    state = {"positions": {}, "equity": 10000.0}
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.exchange.notify", new_callable=AsyncMock), \
+             patch("asyncio.sleep", new_callable=AsyncMock), \
+             pytest.raises(RuntimeError, match="order2"):
+            await live_bot.reconcile_exchange_positions(state, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+
+# ── Bug Fix: ghost reconciliation uses per-position entry_fee ──
+
+@pytest.mark.asyncio
+async def test_ghost_reconcile_uses_position_entry_fee():
+    """Ghost P&L must use position's entry_fee instead of config.FEE_ENTRY."""
+    entry_price = 100.0
+    exit_price = 105.0
+
+    state = {
+        "positions": {
+            "BTC/USDT": {
+                "entry_price": entry_price, "direction": 1,
+                "qty": 0.1, "bet_amt": 1000.0,
+                "entry_time": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+                "entry_funding_rate": 0.0001, "funding_rates": [0.0001],
+                "sl_price": 95.0, "tp_price": 110.0, "entry_atr": 2.5,
+                "entry_prob": 0.6, "entry_vol_regime": 0.5,
+                "entry_fee": config.FEE_TAKER,
+            }
+        },
+        "equity": 10000.0, "peak_equity": 10000.0,
+        "recent_trade_returns": [],
+    }
+
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_open_orders = AsyncMock(return_value=[])
+    mock_exchange.fetch_positions = AsyncMock(return_value=[])
+    mock_exchange.fetch_my_trades = AsyncMock(return_value=[
+        {"price": exit_price, "amount": 0.1}
+    ])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.exchange.log_trade"), \
+             patch("live.exchange.notify", new_callable=AsyncMock), \
+             patch("live.exchange.save_state"):
+            await live_bot.reconcile_exchange_positions(state, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    gross_r = (exit_price / entry_price) - 1.0
+    expected_net_r = gross_r - (config.FEE_TAKER + config.FEE_EXIT)
+    # Also subtract funding cost (same as production code)
+    from live.exchange import _compute_bars_held
+    bars_held = _compute_bars_held(state["positions"].get("BTC/USDT", {"entry_time": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()}))
+    if bars_held > 0:
+        n_settlements = (bars_held * config.BAR_MINUTES) / 480.0
+        expected_net_r -= n_settlements * 0.0001  # avg funding
+    expected_pnl = 1000.0 * expected_net_r
+    # Tight tolerance: difference between FEE_MAKER and FEE_TAKER on 1000 = 0.30
+    assert abs(state["equity"] - (10000.0 + expected_pnl)) < 0.1

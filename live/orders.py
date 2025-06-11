@@ -21,7 +21,7 @@ async def execute_entry(symbol: str, direction: int, amount_usdt: float,
         price = ticker["last"]
         qty = amount_usdt / price
         logger.info("[DRY] %s %.6f %s @ %.2f (limit)", side.upper(), qty, symbol, price)
-        return {"price": price, "qty": qty}
+        return {"price": price, "qty": qty, "entry_fee": config.FEE_MAKER}
 
     order_id = None
     try:
@@ -50,7 +50,7 @@ async def execute_entry(symbol: str, direction: int, amount_usdt: float,
             fill_price = order_status.get("average") or limit_price
             _v = order_status.get("filled"); fill_qty = _v if _v is not None else qty
             logger.info("[LIVE] Limit filled %s @ %.2f (maker fee)", symbol, fill_price)
-            return {"price": fill_price, "qty": fill_qty}
+            return {"price": fill_price, "qty": fill_qty, "entry_fee": config.FEE_MAKER}
 
         # Terminal non-fill (expired/canceled/rejected) — skip cancel, go to market
         if order_status and order_status["status"] in ("expired", "canceled", "rejected"):
@@ -71,7 +71,8 @@ async def execute_entry(symbol: str, direction: int, amount_usdt: float,
                     if recheck["status"] == "closed":
                         _v = recheck.get("filled")
                         return {"price": float(recheck.get("average") or limit_price),
-                                "qty": float(_v if _v is not None else qty)}
+                                "qty": float(_v if _v is not None else qty),
+                                "entry_fee": config.FEE_MAKER}
                     logger.error("Order %s stuck open for %s, aborting entry", order_id, symbol)
                     try:
                         await notify(f"CRITICAL: Stuck order {order_id} for {symbol} -- manual cancel needed")
@@ -93,7 +94,8 @@ async def execute_entry(symbol: str, direction: int, amount_usdt: float,
             if cancelled["status"] == "closed":
                 _v = cancelled.get("filled")
                 return {"price": float(cancelled.get("average") or limit_price),
-                        "qty": float(_v if _v is not None else qty)}
+                        "qty": float(_v if _v is not None else qty),
+                        "entry_fee": config.FEE_MAKER}
 
             already_filled = float(cancelled.get("filled") or 0)
             already_avg = float(cancelled.get("average") or limit_price)
@@ -101,7 +103,7 @@ async def execute_entry(symbol: str, direction: int, amount_usdt: float,
 
         if already_filled > 0 and remaining_qty < qty * 0.01:
             logger.info("[LIVE] Partial fill %.6f %s, remainder trivial", already_filled, symbol)
-            return {"price": already_avg, "qty": already_filled}
+            return {"price": already_avg, "qty": already_filled, "entry_fee": config.FEE_MAKER}
 
         # Market order for remainder (or full qty if nothing filled)
         market_qty = remaining_qty if already_filled > 0 else qty
@@ -115,12 +117,14 @@ async def execute_entry(symbol: str, direction: int, amount_usdt: float,
         if already_filled > 0:
             total_qty = already_filled + mkt_filled
             avg_price = (already_filled * already_avg + mkt_filled * mkt_price) / total_qty
+            entry_fee = (already_filled * config.FEE_MAKER + mkt_filled * config.FEE_TAKER) / total_qty
         else:
             total_qty = mkt_filled
             avg_price = mkt_price
+            entry_fee = config.FEE_TAKER
 
         logger.info("[LIVE] Market fill %s @ %.2f qty=%.6f (taker fee)", symbol, avg_price, total_qty)
-        return {"price": avg_price, "qty": total_qty}
+        return {"price": avg_price, "qty": total_qty, "entry_fee": entry_fee}
 
     except Exception as e:
         logger.error("Entry failed for %s: %s", symbol, e)

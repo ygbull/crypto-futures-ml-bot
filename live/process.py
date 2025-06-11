@@ -372,6 +372,7 @@ async def process_symbol(symbol: str, exec_, state: dict,
 
     entry_price = result["price"]
     qty = result["qty"]
+    entry_fee = result.get("entry_fee", config.FEE_ENTRY)
 
     # SL/TP levels (computed early for schema-complete first save)
     if direction == 1:
@@ -397,6 +398,7 @@ async def process_symbol(symbol: str, exec_, state: dict,
         "entry_prob": p, "entry_funding_rate": 0.0,
         "funding_rates": [], "entry_vol_regime": _entry_vol_regime,
         "current_vol_regime": _entry_vol_regime,
+        "entry_fee": entry_fee,
     }
     save_state(state)
     update_open_positions(len(state["positions"]))

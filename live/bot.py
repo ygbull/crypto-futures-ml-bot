@@ -273,6 +273,10 @@ async def main():
             btc_df = await exec_.fetch_ohlcv_full(
                 "BTC/USDT", config.TIMEFRAME, limit=config.LIVE_OHLCV_LIMIT
             )
+            # Drop incomplete (current) bar — BTC features must use closed bars (matches training)
+            from live.data_fetch import _drop_incomplete_bar
+            if btc_df is not None and not btc_df.empty:
+                btc_df = _drop_incomplete_bar(btc_df, config.TIMEFRAME)
             macro_df = await exec_.fetch_macro_data(lookback_days=365)
 
             # Pre-compute BTC features once (avoid recomputing for each altcoin)

@@ -120,7 +120,8 @@ def _handle_exit_result(result, symbol, pos, state, reason, bars_held, caller) -
     gross_r = (actual_exit / pos["entry_price"] - 1.0) if d == 1 else \
               (pos["entry_price"] - actual_exit) / pos["entry_price"]
     s_model = compute_exit_slippage(pos, actual_exit)  # tracked for monitoring only
-    net_r = gross_r - (config.FEE_ENTRY + config.FEE_EXIT)  # no model slippage on real fills
+    entry_fee = pos.get("entry_fee", config.FEE_ENTRY)
+    net_r = gross_r - (entry_fee + config.FEE_EXIT)  # no model slippage on real fills
 
     # Funding costs (identical across all callers)
     if bars_held > 0:
@@ -309,7 +310,8 @@ async def _check_adl_ghost(symbol, pos, state, exec_, caller) -> bool:
         trade_id = pos.get("trade_id", "")
         gross_r = (actual_exit / pos["entry_price"] - 1.0) if d == 1 else \
                   (pos["entry_price"] - actual_exit) / pos["entry_price"]
-        net_r = gross_r - (config.FEE_ENTRY + config.FEE_EXIT)
+        entry_fee = pos.get("entry_fee", config.FEE_ENTRY)
+        net_r = gross_r - (entry_fee + config.FEE_EXIT)
 
         bars_held = _compute_bars_held(pos)
         if bars_held > 0:
