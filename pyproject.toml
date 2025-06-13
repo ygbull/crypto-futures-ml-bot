@@ -1,0 +1,2 @@
+[tool.pytest.ini_options]
+markers = ["slow: marks tests that load large real artifacts (100MB+ .joblib files)"]
