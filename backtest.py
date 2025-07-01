@@ -21,7 +21,7 @@ def build_rolling_predictions(ds, models_list, feature_cols, embargo=0):
     Falls back to single-model prediction for backward compatibility.
     """
     n = len(ds)
-    X_np = ds[feature_cols].values.astype(float)
+    X_df = ds[feature_cols].astype(float)
     prob = np.full(n, 0.5)
     base_rates = np.full(n, 0.40)
 
@@ -41,7 +41,7 @@ def build_rolling_predictions(ds, models_list, feature_cols, embargo=0):
             continue
 
         seg_end = min(seg_end, n)
-        X_seg = X_np[seg_start:seg_end]
+        X_seg = X_df.iloc[seg_start:seg_end]
 
         # Ensemble prediction (rank averaging across model types)
         if "models" in m and isinstance(m["models"], dict):
