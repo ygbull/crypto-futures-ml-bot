@@ -16,6 +16,141 @@ from backtesting.portfolio import (
 )
 
 
+RECENT_WINDOW_DAYS = int(os.environ.get("RECENT_DAYS", 35))
+
+
+def _print_recent_window(tdf, result, days=RECENT_WINDOW_DAYS):
+    """
+    Detailed breakdown of the last N days of backtest trades.
+    Designed for comparison against a live bot running on EC2.
+    Uses fractional-mode trades (passed as tdf).
+    """
+    tdf = tdf.copy()
+    tdf["entry_dt"] = pd.to_datetime(tdf["entry_t"])
+    tdf["exit_dt"] = pd.to_datetime(tdf["exit_t"])
+
+    window_end = tdf["entry_dt"].max()
+    window_start = window_end - pd.Timedelta(days=days)
+    recent = tdf[tdf["entry_dt"] >= window_start].copy()
+
+    date_from = window_start.strftime("%Y-%m-%d")
+    date_to = window_end.strftime("%Y-%m-%d")
+
+    print(f"\n{'='*60}")
+    print(f"  RECENT {days}-DAY DETAIL  ({date_from} → {date_to})")
+    print(f"  [For comparison with live bot — fractional mode]")
+    print(f"{'='*60}")
+
+    if recent.empty:
+        print(f"  No trades entered in this window.")
+        return
+
+    # --- Summary stats ---
+    n = len(recent)
+    wr = (recent["pnl_usd"] > 0).mean()
+    net_pnl = recent["pnl_usd"].sum()
+    win_rows = recent[recent["pnl_usd"] > 0]
+    loss_rows = recent[recent["pnl_usd"] <= 0]
+    pf = (win_rows["pnl_usd"].sum() / -loss_rows["pnl_usd"].sum()
+          if not loss_rows.empty and loss_rows["pnl_usd"].sum() < 0 else 99.9)
+    avg_win_r = win_rows["net_r"].mean() * 100 if not win_rows.empty else 0.0
+    avg_loss_r = loss_rows["net_r"].mean() * 100 if not loss_rows.empty else 0.0
+
+    print(f"  Trades: {n}   WR: {wr:.0%}   PF: {pf:.2f}   Net PnL: ${net_pnl:+.1f}")
+    if avg_loss_r != 0:
+        wl = abs(avg_win_r / avg_loss_r)
+        print(f"  Avg win: {avg_win_r:+.2f}%   Avg loss: {avg_loss_r:+.2f}%   "
+              f"W/L: {wl:.2f}x")
+
+    # Sharpe for the window using daily_returns from result
+    dr = result.get("daily_returns")
+    if dr is not None:
+        w_dr = dr[dr.index >= pd.Timestamp(window_start.date())]
+        if len(w_dr) > 1 and w_dr.std() > 0:
+            w_sharpe = w_dr.mean() / w_dr.std() * np.sqrt(252)
+            print(f"  Sharpe (window):  {w_sharpe:.2f}")
+
+    # Exit reasons
+    exit_counts = recent["exit_reason"].value_counts()
+    exit_str = "   ".join(f"{r}: {c}" for r, c in exit_counts.items())
+    print(f"  Exits:  {exit_str}")
+
+    # Long vs short breakdown
+    longs = (recent["dir"] == "L").sum()
+    shorts = (recent["dir"] == "S").sum()
+    long_wr = (recent[recent["dir"] == "L"]["pnl_usd"] > 0).mean() if longs > 0 else 0.0
+    short_wr = (recent[recent["dir"] == "S"]["pnl_usd"] > 0).mean() if shorts > 0 else 0.0
+    print(f"  Direction: L {longs} ({long_wr:.0%} WR)   S {shorts} ({short_wr:.0%} WR)")
+
+    # Avg hold time
+    avg_bars = ((recent["exit_dt"] - recent["entry_dt"])
+                .dt.total_seconds()
+                .div(config.BAR_MINUTES * 60)
+                .mean())
+    print(f"  Avg hold: {avg_bars:.1f} bars ({avg_bars * config.BAR_MINUTES / 60:.1f}h)")
+
+    # --- Per-symbol breakdown ---
+    print(f"\n  Per-symbol:")
+    print(f"  {'Symbol':<12} {'Trades':>6} {'WR':>5} {'PF':>5} {'PnL':>8}")
+    print(f"  {'-'*40}")
+    for sym in config.SYMBOLS:
+        grp = recent[recent["symbol"] == sym]
+        if grp.empty:
+            continue
+        sym_pnl = grp["pnl_usd"].sum()
+        sym_wr = (grp["pnl_usd"] > 0).mean()
+        sym_wins = grp[grp["pnl_usd"] > 0]["pnl_usd"].sum()
+        sym_loss = grp[grp["pnl_usd"] <= 0]["pnl_usd"].sum()
+        sym_pf = sym_wins / -sym_loss if sym_loss < 0 else 99.9
+        print(f"  {sym:<12} {len(grp):>6} {sym_wr:>4.0%} {sym_pf:>5.2f} "
+              f"${sym_pnl:>+7.1f}")
+
+    # --- Daily closed-PnL table ---
+    recent["exit_date"] = recent["exit_dt"].dt.normalize()
+    exit_dates = pd.date_range(
+        start=recent["exit_date"].min(),
+        end=recent["exit_date"].max(),
+        freq="D",
+    )
+    by_exit = recent.groupby("exit_date")
+
+    print(f"\n  Daily PnL (closed trades, by exit date):")
+    print(f"  {'Date':<12} {'Closed':>6} {'Wins':>4} {'Day PnL':>9} {'Equity':>9}")
+    print(f"  {'-'*44}")
+    running_pnl = 0.0
+    for d in exit_dates:
+        if d not in by_exit.groups:
+            # No exits this day — still show equity if we have a previous value
+            continue
+        grp = by_exit.get_group(d)
+        day_pnl = grp["pnl_usd"].sum()
+        running_pnl += day_pnl
+        day_wins = int((grp["pnl_usd"] > 0).sum())
+        eq = float(grp["equity"].iloc[-1])  # equity after last exit of the day
+        pnl_sign = "+" if day_pnl >= 0 else ""
+        print(f"  {d.strftime('%Y-%m-%d'):<12} {len(grp):>6} {day_wins:>4} "
+              f"  ${pnl_sign}{day_pnl:.1f}".ljust(12) +
+              f"  ${eq:>8.0f}")
+
+    # --- Individual trade log ---
+    print(f"\n  Trade log:")
+    hdr = (f"  {'Entry':<13} {'Exit':<13} {'Symbol':<10} "
+           f"{'D':1} {'Bars':>4} {'Reason':<6} {'Net R':>7} {'PnL':>7}  Regime")
+    print(hdr)
+    print(f"  {'-'*70}")
+    for _, t in recent.sort_values("entry_dt").iterrows():
+        entry_s = t["entry_dt"].strftime("%m-%d %H:%M")
+        exit_s = t["exit_dt"].strftime("%m-%d %H:%M")
+        bars = int((t["exit_dt"] - t["entry_dt"]).total_seconds()
+                   / (config.BAR_MINUTES * 60))
+        nr_s = f"{t['net_r'] * 100:+.2f}%"
+        pnl_s = f"${t['pnl_usd']:+.1f}"
+        regime = t.get("regime", "")
+        print(f"  {entry_s:<13} {exit_s:<13} {t['symbol']:<10} "
+              f"{t['dir']:1} {bars:>4} {t['exit_reason']:<6} "
+              f"{nr_s:>7} {pnl_s:>7}  {regime}")
+
+
 def _print_result_block(result, label, sizing_desc):
     """Print a single backtest result summary block."""
     print(f"\n{'='*60}")
@@ -328,6 +463,11 @@ def main():
             if result_frac.get("mtm_dd", 0) < 0:
                 print(f"    MtM DD: {result_frac['mtm_dd']*100:.1f}% "
                       f"(mark-to-market, worst intraday)")
+
+    # --- Recent window detail for live bot comparison ---
+    if "trades" in result_frac and result_frac["trades"]:
+        tdf_frac = pd.DataFrame(result_frac["trades"])
+        _print_recent_window(tdf_frac, result_frac)
 
 
 if __name__ == "__main__":
