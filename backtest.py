@@ -126,7 +126,7 @@ def backtest_bidirectional_quant(
     _p = prob[:_limit]
     _br = base_rates[:_limit]
     _valid = ~((_br - 0.02 < _p) & (_p < _br + 0.01))           # dead zone
-    _valid &= ~(adx_arr[:_limit] < config.MIN_ADX)               # ~(< thresh) preserves NaN
+    _valid &= (adx_arr[:_limit] >= config.MIN_ADX)                # NaN blocked (matches live bot)
     _valid &= (_p >= _br + config.TAU_EDGE)                       # entry threshold
     signal_indices = set(np.where(_valid)[0])
 

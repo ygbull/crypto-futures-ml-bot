@@ -317,7 +317,7 @@ def test_signal_prefilter_matches_bar_by_bar():
     _p = prob[:_limit]
     _br = base_rates[:_limit]
     _valid = ~((_br - 0.02 < _p) & (_p < _br + 0.01))
-    _valid &= ~(adx_arr[:_limit] < config.MIN_ADX)
+    _valid &= (adx_arr[:_limit] >= config.MIN_ADX)
     _valid &= (_p >= _br + config.TAU_EDGE)
     vectorized_signals = list(np.where(_valid)[0])
 
@@ -328,10 +328,10 @@ def test_signal_prefilter_matches_bar_by_bar():
     assert len(original_signals) > 10, "Sanity: should find signals with random probs in [0.3,0.7]"
 
 
-def test_signal_prefilter_nan_adx_passes_through():
+def test_signal_prefilter_nan_adx_blocked():
     """
-    NaN ADX bars must NOT be filtered out by the vectorized pre-filter,
-    matching the bar-by-bar behavior where float(NaN) < 18.0 returns False.
+    NaN ADX bars must be blocked by the vectorized pre-filter (fail-closed),
+    matching the live bot behavior where NaN ADX skips entry.
     """
     ds = _make_test_ds(n=500)
     n = len(ds)
@@ -345,12 +345,12 @@ def test_signal_prefilter_nan_adx_passes_through():
 
     _limit = n - (1 + H)
     _valid = ~((base_rates[:_limit] - 0.02 < prob[:_limit]) & (prob[:_limit] < base_rates[:_limit] + 0.01))
-    _valid &= ~(adx_arr[:_limit] < config.MIN_ADX)
+    _valid &= (adx_arr[:_limit] >= config.MIN_ADX)
     _valid &= (prob[:_limit] >= base_rates[:_limit] + config.TAU_EDGE)
 
     signals = np.where(_valid)[0]
-    # Bar 100 has NaN ADX. ~(NaN < 18) = ~False = True. It should pass through.
-    assert 100 in signals, "NaN ADX bar must pass through the pre-filter"
+    # Bar 100 has NaN ADX. NaN >= 18 = False. It should be blocked.
+    assert 100 not in signals, "NaN ADX bar must be blocked by the pre-filter"
 
 
 def test_backtest_uses_vectorized_signal_prefilter():

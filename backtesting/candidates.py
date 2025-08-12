@@ -64,7 +64,7 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
     _p = prob[_range]
     _br = base_rates[_range]
     _valid = ~((_br - 0.02 < _p) & (_p < _br + 0.01))
-    _valid &= ~(adx_arr[_range] < config.MIN_ADX)   # use ~(< threshold) not (>= threshold) to preserve NaN semantics
+    _valid &= (adx_arr[_range] >= config.MIN_ADX)    # NaN blocked (fail-closed, matches live bot)
     _valid &= (_p >= _br + config.TAU_EDGE)
     _signal_indices = np.where(_valid)[0] + test_start
 
