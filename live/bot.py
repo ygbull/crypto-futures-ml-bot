@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import config
 from data import AsyncExecutor
+from risk import compute_mtm_equity
 from live.infra import (
     shutdown_event, load_state, save_state, load_models,
     notify, close_discord_session, _compute_bars_held,
@@ -250,10 +251,13 @@ async def main():
         save_state(state)
 
     # Seed gauges with post-reconciliation values before first Prometheus scrape
+    mtm_eq = compute_mtm_equity(state)
+    state["peak_equity"] = max(state.get("peak_equity", mtm_eq), mtm_eq)
+    save_state(state)  # persist MTM peak immediately — bot may die before first cycle end
     update_equity(state["equity"])
     update_open_positions(len(state.get("positions", {})))
-    _peak = state.get("peak_equity", state["equity"])
-    update_drawdown((1 - state["equity"] / _peak) * 100 if _peak > 0 else 0)
+    _peak = state["peak_equity"]
+    update_drawdown((1 - mtm_eq / _peak) * 100 if _peak > 0 else 0)
     start_metrics_server()
 
     # Shared lock to prevent WS and polling from exiting same position
@@ -308,13 +312,18 @@ async def main():
             # Single gc.collect after all symbols (deferred from per-symbol)
             gc.collect()
 
+            # ── MTM peak update + persistence (order matters for crash recovery) ──
+            mtm_eq = compute_mtm_equity(state)
+            state["peak_equity"] = max(state.get("peak_equity", mtm_eq), mtm_eq)
+            save_state(state)  # persists last_price updates + new peak
+
             # ── Cycle metrics ──
             from metrics import observe_cycle_duration, update_rolling_auc
             observe_cycle_duration(time.monotonic() - _t0)
             update_equity(state["equity"])
             update_open_positions(len(state["positions"]))
-            _peak = state.get("peak_equity", state["equity"])
-            update_drawdown((1 - state["equity"] / _peak) * 100 if _peak > 0 else 0)
+            _peak = state["peak_equity"]
+            update_drawdown((1 - mtm_eq / _peak) * 100 if _peak > 0 else 0)
 
             # ── Cycle summary ──
             skipped    = [r for r in cycle_results if r["action"] == "skip"]
@@ -324,7 +333,7 @@ async def main():
             retry_exit = [r for r in cycle_results if r["action"] == "retry_exit"]
             errors     = [r for r in cycle_results if r["action"] == "error"]
 
-            parts = [f"Cycle {cycle}", f"Eq=${state['equity']:.0f}",
+            parts = [f"Cycle {cycle}", f"Eq=${state['equity']:.0f} MTM=${mtm_eq:.0f}",
                      f"Open: {len(state['positions'])}/{config.MAX_CONCURRENT}"]
             if skipped:
                 skip_strs = [f"{r.get('symbol','?').split('/')[0]}({r.get('reason','?')})" for r in skipped]

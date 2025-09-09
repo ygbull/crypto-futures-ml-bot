@@ -155,13 +155,14 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
             else:
                 regime = "bear"
 
+        # --- Bar-level mark-to-market (for portfolio DD scaling, no future drift) ---
+        bar_mtm = {}
         # --- Daily mark-to-market (EOD unrealized return per calendar day) ---
         daily_mtm = {}
         for b in range(max(1, exit_i - entry_i + 1)):
             bi = entry_i + b
             if bi >= n:
                 break
-            bar_date = pd.Timestamp(date_arr[bi])
             bar_close = float(close_arr[bi])
             if direction == 1:
                 unreal_gross = (bar_close / entry_price) - 1.0
@@ -169,7 +170,9 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
                 unreal_gross = (entry_price - bar_close) / entry_price
             # Approximate unrealized net return (subtract entry+exit fees)
             unreal_net = unreal_gross - (config.FEE_ENTRY + config.FEE_EXIT)
-            daily_mtm[bar_date] = unreal_net  # last bar of day wins
+            bar_mtm[ts_arr[bi]] = unreal_net          # bar-level key (no future drift)
+            bar_date = pd.Timestamp(date_arr[bi])
+            daily_mtm[bar_date] = unreal_net           # day-level key (last bar of day wins)
 
         candidates.append({
             "symbol": symbol,
@@ -183,6 +186,7 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
             "bars_held": exit_i - entry_i,
             "regime": regime,
             "daily_mtm": daily_mtm,
+            "bar_mtm": bar_mtm,
         })
 
     return candidates

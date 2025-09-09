@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import config
 from live.infra import save_state, log_trade, notify, _compute_bars_held
+from risk import compute_mtm_equity
 
 logger = logging.getLogger("bot.exit")
 
@@ -144,9 +145,7 @@ def _handle_exit_result(result, symbol, pos, state, reason, bars_held, caller) -
         pnl = pos["bet_amt"] * filled_frac * net_r
 
         state["equity"] += pnl
-        state["peak_equity"] = max(
-            state.get("peak_equity", state["equity"]), state["equity"]
-        )
+        # Peak update deferred to AFTER position resize (avoid double-counting)
         from metrics import update_equity
         update_equity(state["equity"])
 
@@ -178,6 +177,10 @@ def _handle_exit_result(result, symbol, pos, state, reason, bars_held, caller) -
         pos["qty"] = original_qty - filled_qty
         pos["bet_amt"] *= (1 - filled_frac)
         pos.pop("_exit_failures", None)
+        # Peak update AFTER resize — MTM now reflects reduced position
+        state["peak_equity"] = max(
+            state.get("peak_equity", state["equity"]), compute_mtm_equity(state)
+        )
         save_state(state)
 
         dir_str = "L" if d == 1 else "S"
@@ -189,9 +192,7 @@ def _handle_exit_result(result, symbol, pos, state, reason, bars_held, caller) -
     pnl = pos["bet_amt"] * net_r
 
     state["equity"] += pnl
-    state["peak_equity"] = max(
-        state.get("peak_equity", state["equity"]), state["equity"]
-    )
+    # Peak update deferred to AFTER position deletion (avoid double-counting)
     from metrics import update_equity, record_trade, update_open_positions
     update_equity(state["equity"])
 
@@ -228,6 +229,10 @@ def _handle_exit_result(result, symbol, pos, state, reason, bars_held, caller) -
     # Critical state mutations
     pos.pop("_exit_failures", None)
     del state["positions"][symbol]
+    # Peak update AFTER deletion — MTM now reflects remaining positions only
+    state["peak_equity"] = max(
+        state.get("peak_equity", state["equity"]), compute_mtm_equity(state)
+    )
     update_open_positions(len(state["positions"]))
     state.setdefault("cooldowns", {})[symbol] = (
         datetime.now(timezone.utc)
@@ -330,9 +335,7 @@ async def _check_adl_ghost(symbol, pos, state, exec_, caller) -> bool:
 
         # Synchronous state mutations (all before any await)
         state["equity"] += pnl
-        state["peak_equity"] = max(
-            state.get("peak_equity", state["equity"]), state["equity"]
-        )
+        # Peak update deferred to AFTER position deletion (avoid double-counting)
         from metrics import update_equity as _ue, record_trade as _rt, update_open_positions as _uop
         _ue(state["equity"])
         # ADL ghost IS a completed trade for Kelly sizing
@@ -364,6 +367,10 @@ async def _check_adl_ghost(symbol, pos, state, exec_, caller) -> bool:
                         trade_id, symbol, pnl, state["equity"], actual_exit)
 
         del state["positions"][symbol]
+        # Peak update AFTER deletion — MTM reflects remaining positions only
+        state["peak_equity"] = max(
+            state.get("peak_equity", state["equity"]), compute_mtm_equity(state)
+        )
         _rt(symbol, "L" if d == 1 else "S", ghost_reason)
         _uop(len(state["positions"]))
         state.setdefault("cooldowns", {})[symbol] = (

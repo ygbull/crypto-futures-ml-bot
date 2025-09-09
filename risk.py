@@ -1,4 +1,5 @@
-"""Shared risk management: Kelly sizing, volatility targeting, drawdown scaling.
+"""Shared risk management: Kelly sizing, volatility targeting, drawdown scaling,
+MTM equity computation.
 
 Used by both live_bot.py and backtest_portfolio.py to ensure parity.
 """
@@ -71,3 +72,21 @@ def compute_dd_scale(equity, peak_equity):
         return 0.25 * (1.0 - frac)
     else:
         return 0.0
+
+
+def compute_mtm_equity(state):
+    """Mark-to-market equity: realized equity + unrealized P&L from open positions.
+
+    Uses each position's ``last_price`` (updated each cycle during exit-check
+    OHLCV fetch).  Falls back to ``entry_price`` when ``last_price`` is missing
+    (first cycle after restart / migration), giving unrealized = 0.
+    """
+    equity = state["equity"]
+    for _sym, pos in state.get("positions", {}).items():
+        entry_p = pos["entry_price"]
+        last_p = pos.get("last_price", entry_p)
+        d = pos["direction"]
+        if entry_p > 0:
+            raw_r = d * (last_p - entry_p) / entry_p
+            equity += pos["bet_amt"] * raw_r
+    return equity

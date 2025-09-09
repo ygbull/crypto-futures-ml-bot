@@ -13,7 +13,7 @@ from live.infra import notify, save_state, _compute_bars_held, shutdown_event
 from live.exit import check_exit, _handle_exit_result, _check_adl_ghost, compute_exit_slippage, _update_auc_halt
 from live.orders import execute_entry, execute_exit
 from live.data_fetch import fetch_symbol_data
-from risk import compute_kelly_fraction, compute_vol_scale, compute_dd_scale
+from risk import compute_kelly_fraction, compute_vol_scale, compute_dd_scale, compute_mtm_equity
 from utils import symbol_to_filename
 from metrics import record_entry_skip, observe_entry_latency, update_open_positions, record_exit_failure
 
@@ -111,6 +111,7 @@ async def process_symbol(symbol: str, exec_, state: dict,
             return _result("skip", symbol, reason="ws_closed")
 
         latest = df.iloc[-1]
+        pos["last_price"] = float(latest["close"])
         bars_held = _compute_bars_held(pos)
         pos["bars_held"] = bars_held
 
@@ -320,31 +321,33 @@ async def process_symbol(symbol: str, exec_, state: dict,
         if not np.isnan(curr_ema) and curr_close < curr_ema:
             direction = -1
 
-    # ── Equity & drawdown check ──
-    if state["equity"] <= 0:
-        logger.error("Equity depleted ($%.2f), no new trades", state["equity"])
+    # ── Equity & drawdown check (mark-to-market) ──
+    mtm_eq = compute_mtm_equity(state)
+    if mtm_eq <= 0:
+        logger.error("MTM equity depleted ($%.2f), no new trades", mtm_eq)
         return _entry_skip(symbol, "equity_depleted")
 
     peak_eq = state.get("peak_equity", state["equity"])
-    dd_scale = compute_dd_scale(state["equity"], peak_eq)
+    dd_scale = compute_dd_scale(mtm_eq, peak_eq)
     if dd_scale <= 0:
-        logger.info("%s: trading halted (DD scale = 0)", symbol)
+        logger.info("%s: trading halted (DD scale=0, MTM=$%.0f peak=$%.0f)",
+                    symbol, mtm_eq, peak_eq)
         return _entry_skip(symbol, "dd_halt")
 
-    # ── Position sizing ──
+    # ── Position sizing (uses MTM equity) ──
     edge = (p - base_rate) / (1.0 - base_rate)
 
     sizing_mode = config.LIVE_SIZING_MODE
     if sizing_mode == "kelly":
         recent_rets = state.get("recent_trade_returns", [])
         kelly_frac = compute_kelly_fraction(recent_rets)
-        bet_amt = state["equity"] * kelly_frac
+        bet_amt = mtm_eq * kelly_frac
     elif sizing_mode == "fractional":
-        bet_amt = state["equity"] * config.FRAC_PER_TRADE
+        bet_amt = mtm_eq * config.FRAC_PER_TRADE
     else:  # "fixed"
         scale = max(0.1, min(edge * config.POSITION_SIZE_SCALE,
                              config.MAX_POSITION_SCALE))
-        bet_amt = min(config.BASE_BET * scale, state["equity"])
+        bet_amt = min(config.BASE_BET * scale, mtm_eq)
 
     # Apply vol targeting and DD scaling
     vol_scale = compute_vol_scale(state.get("daily_returns", []))
@@ -399,6 +402,7 @@ async def process_symbol(symbol: str, exec_, state: dict,
         "funding_rates": [], "entry_vol_regime": _entry_vol_regime,
         "current_vol_regime": _entry_vol_regime,
         "entry_fee": entry_fee,
+        "last_price": entry_price,
     }
     save_state(state)
     update_open_positions(len(state["positions"]))

@@ -8,6 +8,7 @@ from uuid import uuid4
 import config
 from live.infra import notify, save_state, log_trade, _compute_bars_held
 from live.orders import execute_exit
+from risk import compute_mtm_equity
 
 logger = logging.getLogger("bot.exchange")
 
@@ -182,9 +183,7 @@ async def reconcile_exchange_positions(state, exec_):
             pnl = pos.get("bet_amt", 0) * net_r
 
             state["equity"] += pnl
-            state["peak_equity"] = max(
-                state.get("peak_equity", state["equity"]), state["equity"]
-            )
+            # Peak update deferred to AFTER position deletion (avoid double-counting)
             from metrics import update_equity, record_trade, update_open_positions
             update_equity(state["equity"])
             recent_rets = state.setdefault("recent_trade_returns", [])
@@ -214,6 +213,10 @@ async def reconcile_exchange_positions(state, exec_):
                             trade_id, sym, pnl, state["equity"], actual_exit)
             await notify(f"[{trade_id}] RECONCILE: Ghost {sym} pnl=${pnl:+.2f} eq=${state['equity']:.2f}")
             del positions[sym]
+            # Peak update AFTER deletion — MTM reflects remaining positions only
+            state["peak_equity"] = max(
+                state.get("peak_equity", state["equity"]), compute_mtm_equity(state)
+            )
             record_trade(sym, "L" if d == 1 else "S", "GHOST_RECONCILE")
             update_open_positions(len(positions))
 
