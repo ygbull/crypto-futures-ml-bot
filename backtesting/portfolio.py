@@ -5,6 +5,7 @@ applying position sizing, risk management, and portfolio constraints.
 """
 import json
 import os
+from bisect import bisect_right
 from collections import deque
 import numpy as np
 import pandas as pd
@@ -24,6 +25,23 @@ FRAC_PER_TRADE = 0.02         # 2% of equity (flat fractional, no edge scaling)
 
 MAX_PER_BUCKET = config.MAX_PER_BUCKET
 get_bucket = config.get_bucket
+
+
+def _bar_mtm_at(bar_mtm_keys, bar_mtm, ts):
+    """Lookup unrealized return at the most recent bar at or before *ts*.
+
+    bar_mtm_keys: sorted list of bar timestamps for this position.
+    bar_mtm: dict {bar_ts: unrealized_net_return}.
+    ts: current signal timestamp.
+
+    Returns 0.0 if no bar exists at or before *ts*.
+    """
+    if not bar_mtm_keys:
+        return 0.0
+    idx = bisect_right(bar_mtm_keys, ts) - 1
+    if idx >= 0:
+        return bar_mtm[bar_mtm_keys[idx]]
+    return 0.0
 
 
 def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"):
@@ -61,7 +79,7 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
             if ts >= pos["exit_time"]:
                 pnl = pos["bet_amt"] * pos["net_r"]
                 equity += pnl
-                peak_equity = max(peak_equity, equity)
+                # DO NOT update peak here — still_active is incomplete
                 completed.append({
                     "symbol": pos["symbol"],
                     "entry_t": str(pos["signal_time"]),
@@ -83,6 +101,17 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
                 still_active.append(pos)
         active = still_active
 
+        # --- MTM peak update (AFTER all exits processed, active list complete) ---
+        if active:
+            _unrealized_for_peak = sum(
+                pos["bet_amt"] * _bar_mtm_at(
+                    pos["_bar_mtm_keys"], pos["bar_mtm"], ts)
+                for pos in active
+            )
+            peak_equity = max(peak_equity, equity + _unrealized_for_peak)
+        else:
+            peak_equity = max(peak_equity, equity)
+
         # --- Track daily portfolio returns for vol targeting ---
         # Record single daily return for the gap (not one per day with artificial zeros)
         if last_equity_date is not None and current_day > last_equity_date:
@@ -92,16 +121,28 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
             prev_day_equity = equity
         last_equity_date = current_day
 
-        # --- Mark-to-market DD estimate ---
+        # --- Mark-to-market equity ---
         if active:
+            unrealised_current = sum(
+                pos["bet_amt"] * _bar_mtm_at(
+                    pos["_bar_mtm_keys"], pos["bar_mtm"], ts)
+                for pos in active
+            )
+            mtm_equity = equity + unrealised_current
+            # MTM worst tracking (uses MAE for worst-case intraday)
             unrealised_worst = sum(pos["bet_amt"] * pos["mae"] for pos in active)
-            mtm_equity = equity + unrealised_worst
+            mtm_worst_equity = equity + unrealised_worst
             if peak_equity > 0:
-                mtm_dd = (mtm_equity - peak_equity) / peak_equity
+                mtm_dd = (mtm_worst_equity - peak_equity) / peak_equity
                 mtm_worst = min(mtm_worst, mtm_dd)
+        else:
+            mtm_equity = equity
 
-        # --- Gradual drawdown scaling (replaces binary circuit breaker) ---
-        dd_scale = compute_dd_scale(equity, peak_equity)
+        # Update peak from current MTM (captures intra-bar peaks)
+        peak_equity = max(peak_equity, mtm_equity)
+
+        # --- Gradual drawdown scaling (using MTM equity and MTM peak) ---
+        dd_scale = compute_dd_scale(mtm_equity, peak_equity)
         if dd_scale <= 0:
             continue  # halted
 
@@ -119,20 +160,20 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
         if bucket_count >= MAX_PER_BUCKET:
             continue
 
-        # --- Position sizing ---
+        # --- Position sizing (uses MTM equity) ---
         if sizing == "kelly":
             kelly_frac = compute_kelly_fraction(list(recent_trade_returns))
-            bet_amt = equity * kelly_frac
+            bet_amt = mtm_equity * kelly_frac
         elif sizing == "compounding":
             raw_frac = EQUITY_PER_TRADE * cand["edge"] * config.POSITION_SIZE_SCALE
             frac = max(0.01, min(raw_frac, MAX_EQUITY_PER_TRADE))
-            bet_amt = equity * frac
+            bet_amt = mtm_equity * frac
         elif sizing == "fractional":
-            bet_amt = equity * FRAC_PER_TRADE
+            bet_amt = mtm_equity * FRAC_PER_TRADE
         else:  # "fixed"
             scale = max(0.1, min(cand["edge"] * config.POSITION_SIZE_SCALE,
                                  config.MAX_POSITION_SCALE))
-            bet_amt = min(config.BASE_BET * scale, equity)
+            bet_amt = min(config.BASE_BET * scale, mtm_equity)
 
         # Apply vol targeting and drawdown scaling
         vol_scale = compute_vol_scale(daily_portfolio_returns)
@@ -141,6 +182,7 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
         if bet_amt < 10.0:
             continue
 
+        _bar_mtm = cand.get("bar_mtm", {})
         active.append({
             "symbol": symbol,
             "signal_time": ts,
@@ -153,6 +195,8 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
             "bars_held": cand["bars_held"],
             "regime": cand.get("regime", "unknown"),
             "daily_mtm": cand.get("daily_mtm", {}),
+            "bar_mtm": _bar_mtm,
+            "_bar_mtm_keys": sorted(_bar_mtm.keys()),
         })
 
     # Close remaining active positions

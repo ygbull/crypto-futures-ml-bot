@@ -1,6 +1,6 @@
 """Live trading bot -- thin wrapper for backward compatibility."""
 import asyncio
-from risk import compute_kelly_fraction, compute_vol_scale, compute_dd_scale
+from risk import compute_kelly_fraction, compute_vol_scale, compute_dd_scale, compute_mtm_equity
 from live import (
     _compute_bars_held, save_state, load_state, _default_state, log_trade,
     notify, _get_discord_session, close_discord_session, shutdown_event, _handle_signal,
