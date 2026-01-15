@@ -35,7 +35,14 @@ async def fetch_ohlcv_full(
         cached_df = cached_df[cached_df["timestamp"] >= since_dt]
         if not cached_df.empty:
             last_cached_ts = int(cached_df["timestamp"].max().timestamp() * 1000)
-            fetch_since = last_cached_ts + 1
+            first_cached_ts = int(cached_df["timestamp"].min().timestamp() * 1000)
+            # Backfill gap: if cache starts well after since_ms, fetch old data first
+            gap_bars = (first_cached_ts - since_ms) // (tf_seconds * 1000)
+            if gap_bars > 2:
+                logger.debug("Cache gap: %d bars before cache start for %s, backfilling", gap_bars, symbol)
+                fetch_since = since_ms  # backfill from the beginning
+            else:
+                fetch_since = last_cached_ts + 1
             logger.debug("Cache: %d candles for %s", len(cached_df), symbol)
 
     all_rows: List[list] = []
