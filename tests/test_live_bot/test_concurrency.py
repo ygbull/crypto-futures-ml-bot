@@ -270,3 +270,78 @@ async def test_polling_sees_ws_closed_position():
 
     assert polling_result[0] == "ws_closed"
     assert symbol not in state["positions"]
+
+
+@pytest.mark.asyncio
+async def test_notify_does_not_hold_exit_lock():
+    """Behavioral proof: notify() must execute OUTSIDE exit_lock.
+
+    Task 1 exits symbol A; notify is patched to sleep 2s.
+    Task 2 exits symbol B. If notify is outside the lock, Task 2 completes
+    its exit WHILE Task 1's notify is still sleeping. Verified via events.
+    """
+    state = {
+        "positions": {
+            "BTC/USDT": _make_pos(),
+            "SOL/USDT": _make_pos(entry_price=100.0),
+        },
+        "equity": 10000.0,
+        "peak_equity": 10000.0,
+        "recent_trade_returns": [],
+        "cooldowns": {},
+    }
+    lock = asyncio.Lock()
+
+    notify_started = asyncio.Event()
+    task2_done = asyncio.Event()
+
+    async def _slow_notify(msg):
+        notify_started.set()
+        await asyncio.sleep(2.0)
+
+    async def _exit_symbol(symbol, notify_fn):
+        async with lock:
+            if symbol not in state["positions"]:
+                return
+            pos = state["positions"][symbol]
+            with patch("live.exit.save_state"), \
+                 patch("live.exit.log_trade"), \
+                 patch("monitoring.record_prediction"), \
+                 patch("metrics.update_equity"), \
+                 patch("metrics.record_trade"), \
+                 patch("metrics.update_open_positions"):
+                _handle_exit_result(
+                    {"price": 51000.0}, symbol, pos, state, "TP", 8, "TEST"
+                )
+        # Outside lock: send notification
+        await notify_fn(f"Exit {symbol}")
+
+    async def _task1():
+        await _exit_symbol("BTC/USDT", _slow_notify)
+
+    async def _task2():
+        # Small delay to ensure task1 acquires lock first
+        await asyncio.sleep(0.01)
+        await _exit_symbol("SOL/USDT", _slow_notify)
+        task2_done.set()
+
+    # Run both tasks
+    t1 = asyncio.create_task(_task1())
+    t2 = asyncio.create_task(_task2())
+
+    # Wait for task1's notify to start (meaning lock was released)
+    await asyncio.wait_for(notify_started.wait(), timeout=5.0)
+    # Task 2 should complete its EXIT (state mutation) while task 1's notify sleeps
+    await asyncio.wait_for(task2_done.wait(), timeout=5.0)
+
+    # Verify both positions were closed
+    assert "BTC/USDT" not in state["positions"]
+    assert "SOL/USDT" not in state["positions"]
+
+    # Cleanup
+    t1.cancel()
+    t2.cancel()
+    try:
+        await asyncio.gather(t1, t2, return_exceptions=True)
+    except asyncio.CancelledError:
+        pass

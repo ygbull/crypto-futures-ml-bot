@@ -944,3 +944,89 @@ def test_trade_dir_survives_feature_selection():
     y = pd.Series(np.random.randint(0, 2, n))
     selected = select_features(X, y, list(X.columns))
     assert "trade_dir" in selected, "trade_dir must survive feature selection (PROTECTED_FEATURES)"
+
+
+# ── Bug Audit 2026-04-04: Metadata mismatch after --max-windows pruning ──
+
+
+def test_metadata_updated_after_max_windows_pruning(tmp_path):
+    """Bug 3: After --max-windows pruning, .meta.json must reflect the pruned
+    model count and AUC range, not the full pre-pruning values."""
+    from unittest.mock import patch
+    import json as _json
+
+    feature_cols = ["f1", "f2"]
+    raw_feature_cols = ["f1", "f2", "f3"]
+
+    # Create a saved model with 2 windows (existing)
+    models_list_existing = [
+        {"cutoff_idx": 1000, "auc_val": 0.55, "models": {}},
+        {"cutoff_idx": 2000, "auc_val": 0.58, "models": {}},
+    ]
+    saved_model = {
+        "feature_cols": feature_cols,
+        "config_hash": "fake_hash",
+        "models_list": models_list_existing,
+    }
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    dump(saved_model, model_dir / "TEST_USDT.joblib")
+
+    # Create prepared data
+    prep_dir = tmp_path / "prepared"
+    prep_dir.mkdir()
+    n = 1000
+    rng = np.random.RandomState(42)
+    ds = pd.DataFrame({
+        "timestamp": pd.date_range("2022-01-01", periods=n, freq="15min"),
+        "y": rng.randint(0, 2, n),
+        **{f: rng.randn(n) for f in raw_feature_cols},
+    })
+    ds.to_parquet(prep_dir / "TEST_USDT.parquet")
+    with open(prep_dir / "TEST_USDT_meta.json", "w") as f:
+        _json.dump({"feature_cols": raw_feature_cols}, f)
+
+    # Training returns 5 windows total
+    models_list_5 = [
+        {"cutoff_idx": 1000 * (i + 1), "auc_val": 0.60 + 0.02 * i, "models": {}}
+        for i in range(5)
+    ]
+
+    with patch("training.worker.config") as mock_config, \
+         patch("training.worker._training_config_hash", return_value="fake_hash"), \
+         patch("training.worker.select_features") as mock_select, \
+         patch("training.worker.train_symbol_rolling") as mock_train, \
+         patch("training.worker.PREPARED_DIR", str(prep_dir)):
+
+        mock_config.MODEL_DIR = str(model_dir)
+        mock_config.ROLLING_RETRAIN = True
+
+        mock_train.return_value = {
+            "models_list": list(models_list_5),  # copy to avoid mutation issues
+            "base_rate": 0.4,
+            "trained_at": "2026-01-01T00:00:00",
+            "feature_cols": feature_cols,
+            "config_hash": "fake_hash",
+        }
+
+        from training.worker import load_and_train as _lat
+        _lat("TEST/USDT", n_workers=1, incremental=True, max_windows=3)
+
+    # Read the saved metadata
+    meta_path = model_dir / "TEST_USDT.meta.json"
+    with open(meta_path) as f:
+        meta = _json.load(f)
+
+    # After pruning to 3 windows, metadata must show n_models=3
+    assert meta["n_models"] == 3, (
+        f"Metadata n_models should be 3 after pruning, got {meta['n_models']}"
+    )
+    # AUC range should be from the LAST 3 windows only (indices 2,3,4)
+    expected_min_auc = 0.60 + 0.02 * 2  # = 0.64
+    expected_max_auc = 0.60 + 0.02 * 4  # = 0.68
+    assert abs(meta["auc_range"][0] - expected_min_auc) < 0.001, (
+        f"auc_range[0] should be {expected_min_auc}, got {meta['auc_range'][0]}"
+    )
+    assert abs(meta["auc_range"][1] - expected_max_auc) < 0.001, (
+        f"auc_range[1] should be {expected_max_auc}, got {meta['auc_range'][1]}"
+    )

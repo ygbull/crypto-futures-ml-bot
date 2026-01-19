@@ -181,9 +181,8 @@ async def test_trade_id_in_adl_ghost_log_trade():
 
     with patch("live.exit.save_state"), \
          patch("live.exit.log_trade") as mock_log, \
-         patch("live.exit.notify", new_callable=AsyncMock), \
          patch("monitoring.record_prediction"):
-        await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
+        _, _ = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
 
     mock_log.assert_called_once()
     trade_record = mock_log.call_args[0][0]

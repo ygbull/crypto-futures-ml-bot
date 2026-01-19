@@ -94,6 +94,28 @@ def test_partial_exit_retains_reduced_position():
         f"bet_amt should be ~15000, got {pos['bet_amt']}"
 
 
+def test_partial_exit_updates_last_price_to_actual_exit():
+    """Bug Audit 2026-04-04 Bug 2: After partial fill, pos['last_price'] must
+    reflect the actual exit price (not stale OHLCV price) so that
+    compute_mtm_equity uses accurate pricing for peak_equity."""
+    pos = _make_pos(entry_price=50000.0, qty=1.0, bet_amt=50000.0)
+    pos["last_price"] = 49500.0  # stale OHLCV price from 15min ago
+    state = _make_state(pos=pos)
+    result = {"price": 51000.0, "filled": 0.7}
+
+    with patch("live.exit.save_state"), \
+         patch("live.exit.log_trade"):
+        status = live_bot._handle_exit_result(
+            result, "BTC/USDT", pos, state, "WS_TP", 8, "WS"
+        )
+
+    assert status == "partial"
+    assert pos["last_price"] == 51000.0, (
+        f"last_price must be updated to actual exit price (51000.0), "
+        f"got {pos['last_price']}"
+    )
+
+
 def test_partial_exit_pnl_proportional():
     """BUG-001: P&L for partial fill must be proportional (filled_frac * bet_amt * net_r)."""
     pos = _make_pos(entry_price=50000.0, qty=1.0, bet_amt=50000.0, direction=1)
@@ -267,11 +289,13 @@ async def test_adl_ghost_detected_after_3_failures():
 
     with patch("live.exit.save_state"), \
          patch("live.exit.log_trade") as mock_log, \
-         patch("live.exit.notify", new_callable=AsyncMock), \
+         patch("live.exit.notify", new_callable=AsyncMock) as mock_notify, \
          patch("monitoring.record_prediction"):
-        result = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
+        result, ghost_msg = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
 
     assert result is True, "Ghost should be detected"
+    assert ghost_msg is not None, "Ghost must return a notification message"
+    mock_notify.assert_not_awaited(), "_check_adl_ghost must not call notify directly"
     assert "BTC/USDT" not in state["positions"], "Ghost position must be removed"
     assert state["equity"] != initial_equity, "Equity must be updated with ghost P&L"
     # Long entry=50000, exit=52000 -> positive P&L
@@ -298,9 +322,10 @@ async def test_adl_check_position_still_exists():
     mock_exec.exchange = mock_exchange
 
     with patch("live.exit.save_state"):
-        result = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
+        result, ghost_msg = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
 
     assert result is False, "Position still exists, not a ghost"
+    assert ghost_msg is None
     assert pos["_exit_failures"] == 0, "Counter should be reset when position exists"
 
 
@@ -316,9 +341,10 @@ async def test_adl_check_fetch_positions_fails():
     mock_exec = MagicMock()
     mock_exec.exchange = mock_exchange
 
-    result = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
+    result, ghost_msg = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
 
     assert result is False, "Should fail-safe (retain position) on API error"
+    assert ghost_msg is None
     assert "BTC/USDT" in state["positions"], "Position must be retained"
 
 
@@ -342,9 +368,8 @@ async def test_adl_ghost_pnl_uses_trade_history():
 
     with patch("live.exit.save_state"), \
          patch("live.exit.log_trade") as mock_log, \
-         patch("live.exit.notify", new_callable=AsyncMock), \
          patch("monitoring.record_prediction"):
-        await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "POLL")
+        _, _ = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "POLL")
 
     # Verify P&L computed correctly
     # gross_r = (52000/50000 - 1) = 0.04
@@ -502,9 +527,8 @@ async def test_adl_ghost_uses_position_entry_fee():
 
     with patch("live.exit.save_state"), \
          patch("live.exit.log_trade"), \
-         patch("live.exit.notify", new_callable=AsyncMock), \
          patch("monitoring.record_prediction"):
-        is_ghost = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
+        is_ghost, ghost_msg = await live_bot._check_adl_ghost("BTC/USDT", pos, state, mock_exec, "WS")
 
     assert is_ghost is True
     pnl = state["equity"] - init_eq

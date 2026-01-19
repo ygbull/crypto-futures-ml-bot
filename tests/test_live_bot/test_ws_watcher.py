@@ -399,7 +399,7 @@ async def test_three_failures_triggers_adl_check():
     async def _ghost_side_effect(sym, pos, st, exec_, caller):
         # Ghost detected: remove position so loop exits
         del st["positions"][sym]
-        return True
+        return True, f"Ghost detected: {sym}"
 
     mock_exec = MagicMock()
     mock_exec.exchange.fetch_ohlcv = AsyncMock(return_value=[])

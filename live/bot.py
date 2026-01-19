@@ -143,6 +143,8 @@ async def _watch_one_symbol(symbol, exec_, state, _exit_lock):
             )
 
             if should_exit:
+                _pending_notify = None
+                _ws_action = "continue"  # "continue" | "return"
                 async with _exit_lock:
                     if symbol not in positions:
                         return
@@ -155,28 +157,35 @@ async def _watch_one_symbol(symbol, exec_, state, _exit_lock):
                         record_exit_failure()
                         pos["_exit_failures"] = pos.get("_exit_failures", 0) + 1
                         if pos["_exit_failures"] >= 3:
-                            if await _check_adl_ghost(symbol, pos, state, exec_, "WS"):
-                                return
-                        ws_logger.error("[%s] WS exit failed for %s, retaining position", trade_id, symbol)
-                        await notify(f"[{trade_id}] ERROR: WS exit failed for {symbol}, will retry")
-                        continue
+                            _ghost, _gmsg = await _check_adl_ghost(symbol, pos, state, exec_, "WS")
+                            if _ghost:
+                                _pending_notify = _gmsg
+                                _ws_action = "return"
+                        if _ws_action != "return":
+                            ws_logger.error("[%s] WS exit failed for %s, retaining position", trade_id, symbol)
+                            _pending_notify = f"[{trade_id}] ERROR: WS exit failed for {symbol}, will retry"
+                    else:
+                        status = _handle_exit_result(result, symbol, pos, state, f"WS_{reason}", bars_held, "WS")
 
-                    status = _handle_exit_result(result, symbol, pos, state, f"WS_{reason}", bars_held, "WS")
+                        # Ghost detection for zero_fill (counter incremented inside helper)
+                        if status == "zero_fill" and pos.get("_exit_failures", 0) >= 3:
+                            _ghost, _gmsg = await _check_adl_ghost(symbol, pos, state, exec_, "WS")
+                            if _ghost:
+                                _pending_notify = _gmsg
+                                _ws_action = "return"
+                        if _ws_action != "return":
+                            _pending_notify = f"[{trade_id}] WS EXIT {symbol} ({reason}) status={status}"
+                            _ws_action = "return" if status == "closed" else "continue"
 
-                    # Ghost detection for zero_fill (counter incremented inside helper)
-                    if status == "zero_fill" and pos.get("_exit_failures", 0) >= 3:
-                        if await _check_adl_ghost(symbol, pos, state, exec_, "WS"):
-                            return
-
-                    # Notification is best-effort — safe to fail/cancel
+                # Outside lock: best-effort notification
+                if _pending_notify:
                     try:
-                        await notify(f"[{trade_id}] WS EXIT {symbol} ({reason}) status={status}")
+                        await notify(_pending_notify)
                     except asyncio.CancelledError:
                         pass  # state already saved
-                    if status == "closed":
-                        return  # position closed, task done
-                    # "partial" or "zero_fill": continue watching
-                    continue
+                if _ws_action == "return":
+                    return
+                continue
 
         except asyncio.TimeoutError:
             continue  # retry watch without killing task or resetting bar_tracker
@@ -303,8 +312,11 @@ async def main():
             )
 
             if status == "zero_fill" and pos.get("_exit_failures", 0) >= 3:
-                if await _check_adl_ghost(sym, pos, state, exec_, "CRASH_RECOVERY"):
-                    continue  # ghost handled + notified by _check_adl_ghost
+                _ghost, _gmsg = await _check_adl_ghost(sym, pos, state, exec_, "CRASH_RECOVERY")
+                if _ghost:
+                    if _gmsg:
+                        await notify(_gmsg)
+                    continue
 
             await notify(
                 f"[{trade_id}] CRASH RECOVERY: {'closed' if status == 'closed' else 'attempted'} "

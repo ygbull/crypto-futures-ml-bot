@@ -81,6 +81,8 @@ async def process_symbol(symbol: str, exec_, state: dict,
                     "MAX_HOLD %s: held %.1fh (limit %.1fh), force closing",
                     symbol, _mh_hold_s / 3600, _mh_limit_s / 3600,
                 )
+                _pending_notify = None
+                _mh_return = None
                 async with exit_lock:
                     if symbol not in positions:
                         return _result("exit", symbol, reason="max_hold_ws_closed")  # WS closed it
@@ -92,27 +94,41 @@ async def process_symbol(symbol: str, exec_, state: dict,
                         except Exception as e:
                             logger.error("Max-hold close failed %s: %s", symbol, e)
                             record_exit_failure()
-                            await notify(f"MAX_HOLD FAILED: {symbol}: {e}")
-                            return _result("retry_exit", symbol, reason="max_hold_failed")
-                        if result is None:
+                            _pending_notify = f"MAX_HOLD FAILED: {symbol}: {e}"
+                            _mh_return = _result("retry_exit", symbol, reason="max_hold_failed")
+                        if _mh_return is None and result is None:
                             record_exit_failure()
                             pos["_exit_failures"] = pos.get("_exit_failures", 0) + 1
                             if pos["_exit_failures"] >= 3:
-                                if await _check_adl_ghost(symbol, pos, state, exec_, "MAX_HOLD"):
-                                    return _result("exit", symbol, reason="max_hold_ghost")
-                            logger.error("Max-hold exit returned None for %s", symbol)
-                            return _result("retry_exit", symbol, reason="max_hold_null")
+                                _ghost, _gmsg = await _check_adl_ghost(symbol, pos, state, exec_, "MAX_HOLD")
+                                if _ghost:
+                                    _pending_notify = _gmsg
+                                    _mh_return = _result("exit", symbol, reason="max_hold_ghost")
+                            if _mh_return is None:
+                                logger.error("Max-hold exit returned None for %s", symbol)
+                                _mh_return = _result("retry_exit", symbol, reason="max_hold_null")
                     else:
                         # DRY_RUN: synthetic result (no "filled" key -> treated as full fill)
                         result = {"price": pos["entry_price"]}
 
-                    status = _handle_exit_result(result, symbol, pos, state, "MAX_HOLD", bars_held, "MAX_HOLD")
+                    if _mh_return is None:
+                        status = _handle_exit_result(result, symbol, pos, state, "MAX_HOLD", bars_held, "MAX_HOLD")
 
-                    # Ghost detection for zero_fill
-                    if status == "zero_fill" and pos.get("_exit_failures", 0) >= 3:
-                        if await _check_adl_ghost(symbol, pos, state, exec_, "MAX_HOLD"):
-                            return _result("exit", symbol, reason="max_hold_ghost")
+                        # Ghost detection for zero_fill
+                        if status == "zero_fill" and pos.get("_exit_failures", 0) >= 3:
+                            _ghost, _gmsg = await _check_adl_ghost(symbol, pos, state, exec_, "MAX_HOLD")
+                            if _ghost:
+                                _pending_notify = _gmsg
+                                _mh_return = _result("exit", symbol, reason="max_hold_ghost")
 
+                # Outside lock: best-effort notification
+                if _pending_notify:
+                    try:
+                        await notify(_pending_notify)
+                    except asyncio.CancelledError:
+                        pass
+                if _mh_return is not None:
+                    return _mh_return
                 await notify(f"MAX_HOLD: force closed {symbol} (held {_mh_hold_s/3600:.1f}h) status={status}")
                 if status == "closed":
                     return _result("exit", symbol, reason="MAX_HOLD")
@@ -176,6 +192,8 @@ async def process_symbol(symbol: str, exec_, state: dict,
         )
 
         if should_exit:
+            _pending_notify = None
+            _poll_return = None
             async with exit_lock:
                 # Re-check under lock — WS may have exited between check and lock
                 if symbol not in positions:
@@ -187,31 +205,41 @@ async def process_symbol(symbol: str, exec_, state: dict,
                     record_exit_failure()
                     pos["_exit_failures"] = pos.get("_exit_failures", 0) + 1
                     if pos["_exit_failures"] >= 3:
-                        if await _check_adl_ghost(symbol, pos, state, exec_, "POLL"):
-                            return _result("exit", symbol, reason="poll_ghost")
-                    logger.error("Exit failed for %s, retaining position", symbol)
-                    await notify(f"ERROR: Exit failed for {symbol}, will retry")
-                    return _result("retry_exit", symbol, reason="exit_failed")
+                        _ghost, _gmsg = await _check_adl_ghost(symbol, pos, state, exec_, "POLL")
+                        if _ghost:
+                            _pending_notify = _gmsg
+                            _poll_return = _result("exit", symbol, reason="poll_ghost")
+                    if _poll_return is None:
+                        logger.error("Exit failed for %s, retaining position", symbol)
+                        _pending_notify = f"ERROR: Exit failed for {symbol}, will retry"
+                        _poll_return = _result("retry_exit", symbol, reason="exit_failed")
+                else:
+                    status = _handle_exit_result(result, symbol, pos, state, reason, bars_held, "POLL")
 
-                status = _handle_exit_result(result, symbol, pos, state, reason, bars_held, "POLL")
+                    # Ghost detection for zero_fill (counter incremented inside helper)
+                    if status == "zero_fill" and pos.get("_exit_failures", 0) >= 3:
+                        _ghost, _gmsg = await _check_adl_ghost(symbol, pos, state, exec_, "POLL")
+                        if _ghost:
+                            _pending_notify = _gmsg
+                            _poll_return = _result("exit", symbol, reason="poll_ghost")
 
-                # Ghost detection for zero_fill (counter incremented inside helper)
-                if status == "zero_fill" and pos.get("_exit_failures", 0) >= 3:
-                    if await _check_adl_ghost(symbol, pos, state, exec_, "POLL"):
-                        return _result("exit", symbol, reason="poll_ghost")
+                    if _poll_return is None:
+                        _pending_notify = (f"EXIT {symbol} ({reason}) status={status} "
+                                           f"eq=${state['equity']:.2f}")
+                        if status == "closed":
+                            _poll_return = _result("exit", symbol, reason=reason)
+                        elif status == "partial":
+                            _poll_return = _result("partial", symbol, reason=reason)
+                        else:
+                            _poll_return = _result("retry_exit", symbol, reason="zero_fill")
 
-                # Notification is best-effort — safe to fail/cancel
+            # Outside lock: best-effort notification
+            if _pending_notify:
                 try:
-                    await notify(f"EXIT {symbol} ({reason}) status={status} "
-                                 f"eq=${state['equity']:.2f}")
+                    await notify(_pending_notify)
                 except asyncio.CancelledError:
                     pass  # state already saved
-                if status == "closed":
-                    return _result("exit", symbol, reason=reason)
-                elif status == "partial":
-                    return _result("partial", symbol, reason=reason)
-                return _result("retry_exit", symbol, reason="zero_fill")
-            return _result("retry_exit", symbol, reason="exit_fallthrough")
+            return _poll_return
 
         # Track funding rate over hold period (best-effort, after exit decision)
         try:

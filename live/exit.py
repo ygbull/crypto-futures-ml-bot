@@ -174,6 +174,7 @@ def _handle_exit_result(result, symbol, pos, state, reason, bars_held, caller) -
         # Do NOT call record_prediction — trade is not complete for monitoring purposes
 
         # Update position for remaining qty
+        pos["last_price"] = actual_exit  # use actual fill price for MTM accuracy
         pos["qty"] = original_qty - filled_qty
         pos["bet_amt"] *= (1 - filled_frac)
         pos.pop("_exit_failures", None)
@@ -242,18 +243,18 @@ def _handle_exit_result(result, symbol, pos, state, reason, bars_held, caller) -
     return "closed"
 
 
-async def _check_adl_ghost(symbol, pos, state, exec_, caller) -> bool:
+async def _check_adl_ghost(symbol, pos, state, exec_, caller) -> tuple[bool, str | None]:
     """Check if position was ADL'd/liquidated (ghost on exchange).
 
-    Called after 3 consecutive exit failures. Returns True if ghost detected
-    and position removed, False if position still exists or check failed.
+    Called after 3 consecutive exit failures. Returns (True, notify_msg) if
+    ghost detected and position removed, (False, None) if position still
+    exists or check failed. Caller sends notification after releasing exit_lock.
 
     LOCK NOTE: This function is called inside the shared exit_lock. It holds
-    the lock for up to 20s worst-case (3x5s API calls + 5s Discord notify).
-    This is an accepted design tradeoff because: (1) trigger requires ADL + 3
-    consecutive failures (extremely rare), (2) all timeouts are bounded via
-    asyncio.wait_for, (3) on 15m bars a 20s delay is <2% of one bar.
-    Restructuring 6 call sites was judged higher risk than the bounded delay.
+    the lock for up to 15s worst-case (3x5s API calls). This is an accepted
+    design tradeoff because: (1) trigger requires ADL + 3 consecutive failures
+    (extremely rare), (2) all timeouts are bounded via asyncio.wait_for,
+    (3) on 15m bars a 15s delay is ~1.7% of one bar.
     """
     from monitoring import record_prediction
 
@@ -275,7 +276,7 @@ async def _check_adl_ghost(symbol, pos, state, exec_, caller) -> bool:
                 logger.info("ADL check: %s still on exchange (%.6f contracts), resetting counter",
                             symbol, contracts)
                 pos["_exit_failures"] = 0
-                return False
+                return False, None
 
         # Ghost detected — position is not on exchange
         logger.warning("ADL/GHOST detected for %s: not on exchange after %d exit failures",
@@ -385,13 +386,9 @@ async def _check_adl_ghost(symbol, pos, state, exec_, caller) -> bool:
             enqueue_event("adl_ghost", symbol, {"pnl": round(pnl, 2), "trade_id": trade_id})
         except Exception:
             pass
-        try:
-            await notify(f"[{trade_id}] ADL_GHOST: {symbol} removed, pnl=${pnl:+.2f} eq=${state['equity']:.2f}")
-        except asyncio.CancelledError:
-            pass
-
-        return True
+        ghost_msg = f"[{trade_id}] ADL_GHOST: {symbol} removed, pnl=${pnl:+.2f} eq=${state['equity']:.2f}"
+        return True, ghost_msg
 
     except Exception as e:
         logger.warning("ADL ghost check failed for %s: %s (retaining position)", symbol, e)
-        return False
+        return False, None

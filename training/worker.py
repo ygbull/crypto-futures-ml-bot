@@ -131,6 +131,13 @@ def load_and_train(symbol, n_workers=1, incremental=False, max_windows=None,
         if len(result["models_list"]) > max_windows:
             result["models_list"] = result["models_list"][-max_windows:]
             dump(result, f"{config.MODEL_DIR}/{fname}.joblib")
+            # Re-save metadata to match pruned model count
+            train_meta["n_models"] = len(result["models_list"])
+            train_meta["auc_range"] = [
+                min(m["auc_val"] for m in result["models_list"]),
+                max(m["auc_val"] for m in result["models_list"]),
+            ]
+            save_json(f"{config.MODEL_DIR}/{fname}.meta.json", train_meta)
             print(f"  Pruned to last {max_windows} windows")
 
     print(f"  ✅ Saved: {config.MODEL_DIR}/{fname}.joblib")

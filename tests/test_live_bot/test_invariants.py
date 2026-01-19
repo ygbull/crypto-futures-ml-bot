@@ -179,8 +179,62 @@ def test_check_adl_ghost_api_calls_have_timeouts():
 
 
 def test_check_adl_ghost_discord_session_has_timeout():
-    """Discord aiohttp session must have a bounded total timeout."""
+    """Discord aiohttp session must have a bounded total timeout.
+    Timeout matters for all notify() callers (bot.py, process.py), not just
+    _check_adl_ghost which no longer calls notify directly."""
     src = inspect.getsource(live_bot._get_discord_session)
     assert "ClientTimeout" in src or "timeout" in src.lower(), (
-        "_get_discord_session must configure ClientTimeout to bound lock hold time"
+        "_get_discord_session must configure ClientTimeout to bound notify hold time"
     )
+
+
+# ── Bug Audit 2026-04-04: notify() must not be inside exit_lock ──
+
+
+def test_no_notify_inside_exit_lock_ws():
+    """No await notify() calls should appear inside async with _exit_lock: blocks
+    in _watch_one_symbol. Notify must be sent after the lock is released."""
+    source = inspect.getsource(live_bot._watch_one_symbol)
+    lines = source.split("\n")
+    inside_lock = False
+    lock_indent = 0
+    for line in lines:
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if "async with _exit_lock:" in line:
+            inside_lock = True
+            lock_indent = indent
+            continue
+        if inside_lock:
+            # Exited the lock block when indent returns to lock level or less
+            if stripped and indent <= lock_indent and not stripped.startswith("#"):
+                inside_lock = False
+            elif "await notify(" in line:
+                pytest.fail(
+                    f"Found 'await notify(' inside _exit_lock block in "
+                    f"_watch_one_symbol: {stripped}"
+                )
+
+
+def test_no_notify_inside_exit_lock_process():
+    """No await notify() calls should appear inside async with exit_lock: blocks
+    in process_symbol. Notify must be sent after the lock is released."""
+    source = inspect.getsource(live_bot.process_symbol)
+    lines = source.split("\n")
+    inside_lock = False
+    lock_indent = 0
+    for line in lines:
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if "async with exit_lock:" in line:
+            inside_lock = True
+            lock_indent = indent
+            continue
+        if inside_lock:
+            if stripped and indent <= lock_indent and not stripped.startswith("#"):
+                inside_lock = False
+            elif "await notify(" in line:
+                pytest.fail(
+                    f"Found 'await notify(' inside exit_lock block in "
+                    f"process_symbol: {stripped}"
+                )
