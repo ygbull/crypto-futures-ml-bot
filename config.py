@@ -68,6 +68,7 @@ ROLLING_RETRAIN = True
 RETRAIN_PERIOD = 96 * BAR_MULT * 3    # retrain every ~3 days (more walk-forward windows)
 MIN_TRAIN_BARS = 96 * BAR_MULT * 60   # minimum 60 days of training data
 VAL_BARS = 96 * BAR_MULT * 14         # 14 days validation
+MAX_TRAIN_BARS = None  # None = expanding window (default). Set to int for sliding window cap.
 
 # ===== XGBoost =====
 _XGB_DEFAULTS = dict(
@@ -109,7 +110,7 @@ ENSEMBLE_TYPES = ["xgb", "lgbm", "catboost"]
 _pm = os.getenv("PREDICT_MODELS", "")
 PREDICT_MODELS = [m.strip() for m in _pm.split(",") if m.strip()] if _pm else ENSEMBLE_TYPES
 CALIBRATE_PROBS = True
-MAX_FEATURES_PER_MODEL = 40  # hard cap to prevent feature inflation
+MAX_FEATURES_PER_MODEL = 60  # tuned via experiment (30/40/50/55/60/uncapped), optimizes tail stability
 
 _nthread = XGB_PARAMS.get("nthread", 2)
 
@@ -170,6 +171,10 @@ DD_HALT = -0.15              # halt trading at -15% DD
 MAX_CONCURRENT = 5               # max simultaneous positions
 MAX_PER_BUCKET = 2               # max positions per correlation bucket
 
+# Dynamic correlation guard
+CORR_ENTRY_THRESHOLD = 0.85  # reject entry if avg |corr| with open positions > this
+CORR_LOOKBACK_BARS = 24 * BAR_MULT * 30  # 30 days (24h * 4 bars/h * 30 = 2880 bars at 15m)
+
 CORR_BUCKETS = {
     "l1_high_beta": ["SOL/USDT", "AVAX/USDT"],
     "alt_major":    ["BNB/USDT", "XRP/USDT", "ADA/USDT"],
@@ -195,6 +200,10 @@ LIVE_OHLCV_LIMIT = 2500
 
 LIVE_CONFIDENCE_SIZING = False   # disabled: creates untested divergence from backtest
 AUC_HALT_THRESHOLD = 0.52       # stop new entries when rolling AUC drops below this
+AUC_MIN_SAMPLES_GLOBAL = 100   # min predictions for global AUC (was 30)
+AUC_MIN_SAMPLES_SYMBOL = 50    # min predictions for per-symbol AUC
+AUC_BUFFER_GLOBAL = 500        # max stored global predictions (was 200)
+AUC_BUFFER_SYMBOL = 200        # max stored per-symbol predictions (was 100)
 STALE_POSITION_BARS = 2 * H     # auto-close positions older than this on startup
 
 # ===== Backtest =====

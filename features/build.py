@@ -24,6 +24,7 @@ def add_features(
         fear_greed_df: Optional[pd.DataFrame] = None,
         defi_tvl_df: Optional[pd.DataFrame] = None,
         blockchain_df: Optional[Dict[str, pd.DataFrame]] = None,
+        btc_dvol_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, List[str]]:
     """
     Feature engineering with BAR_MULT-scaled windows.
@@ -62,6 +63,13 @@ def add_features(
 
     d["px_over_ema50"] = d["close"] / ema50 - 1.0
     d["px_over_ema200"] = d["close"] / ema200 - 1.0
+
+    # Trade direction: mirrors labels.py direction logic (invariant #4)
+    if config.ENABLE_SHORTS and config.USE_EMA_FILTER:
+        d["trade_dir"] = np.where(np.isnan(ema200), 1,
+                                  np.where(d["close"] < ema200, -1, 1))
+    else:
+        d["trade_dir"] = 1
 
     d["ema20_slope5"] = ema20 - ema20.shift(5 * M)
 
@@ -149,6 +157,7 @@ def add_features(
         "obv_chg",
         "trendiness", "vol_regime_pct",
         "ema20_50_atr", "px_ema50_atr",
+        "trade_dir",
         "vwap_deviation",
     ]
 
@@ -311,7 +320,10 @@ def add_features(
     # ──────────────────────────────────────────────────────
     if btc_df is not None and not btc_df.empty:
         if btc_enriched is not None:
-            btc_right = btc_enriched[["timestamp", "btc_close", "btc_volume", "btc_r1", "btc_r12", "btc_vol_96"]].dropna(subset=["timestamp"]).sort_values("timestamp")
+            _enr_cols = ["timestamp", "btc_close", "btc_volume", "btc_r1", "btc_r12", "btc_vol_96"]
+            if "btc_rv_30d_annual" in btc_enriched.columns:
+                _enr_cols.append("btc_rv_30d_annual")
+            btc_right = btc_enriched[_enr_cols].dropna(subset=["timestamp"]).sort_values("timestamp")
         else:
             btc = btc_df[["timestamp", "close", "volume"]].copy().sort_values("timestamp")
             btc = btc.rename(columns={"close": "btc_close", "volume": "btc_volume"})
@@ -337,6 +349,25 @@ def add_features(
             "rel_r1", "corr_btc_30", "beta_btc_30", "vol_divergence"
         ]
 
+    # BTC 30-day GK realized vol for VRP — compute from btc_df if not pre-computed
+    if "btc_rv_30d_annual" not in d.columns and btc_df is not None and not btc_df.empty:
+        _btc_ohlcv = btc_df[["timestamp", "open", "high", "low", "close"]].copy().sort_values("timestamp")
+        _btc_log_hl = np.log(_btc_ohlcv["high"] / _btc_ohlcv["low"])
+        _btc_log_co = np.log(_btc_ohlcv["close"] / _btc_ohlcv["open"])
+        _btc_gk = 0.5 * _btc_log_hl**2 - (2.0 * np.log(2.0) - 1.0) * _btc_log_co**2
+        _btc_gk_vol_30d = _btc_gk.rolling(30 * 24 * M).mean().clip(lower=0).pipe(np.sqrt)
+        _btc_rv_annual = _btc_gk_vol_30d * 100.0 * np.sqrt(365.25 * 24 * M)
+        _btc_rv_df = pd.DataFrame({
+            "timestamp": _btc_ohlcv["timestamp"],
+            "btc_rv_30d_annual": _btc_rv_annual,
+        }).dropna(subset=["btc_rv_30d_annual"]).sort_values("timestamp")
+        d = pd.merge_asof(d.sort_values("timestamp"), _btc_rv_df,
+                           on="timestamp", direction="backward")
+
+    # Normalize btc_rv_30d_annual — single point for BOTH paths (btc_enriched and btc_df)
+    if "btc_rv_30d_annual" in d.columns:
+        d["btc_rv_30d_annual"] = d["btc_rv_30d_annual"].ffill().fillna(0.0)
+
     # Delegate remaining context features
     from features.context import add_context_features
     d, feature_cols = add_context_features(
@@ -344,6 +375,7 @@ def add_features(
         htf_dfs=htf_dfs, dvol_df=dvol_df, macro_df=macro_df,
         fear_greed_df=fear_greed_df, defi_tvl_df=defi_tvl_df,
         blockchain_df=blockchain_df,
+        btc_dvol_df=btc_dvol_df,
     )
 
     return d, feature_cols

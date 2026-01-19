@@ -20,6 +20,29 @@ from metrics import record_entry_skip, observe_entry_latency, update_open_positi
 logger = logging.getLogger("bot.process")
 
 
+async def _compute_live_corr_matrix(exec_, symbols):
+    """Compute pairwise 30-day return correlations from recent OHLCV.
+    Uses log returns, drops incomplete bar, and aligns on timestamp
+    (matching backtest/prepare.py path — not position-aligned)."""
+    from live.data_fetch import _drop_incomplete_bar
+    returns = {}
+    for sym in symbols:
+        try:
+            df = await exec_.fetch_ohlcv_full(sym, config.TIMEFRAME,
+                                               limit=config.CORR_LOOKBACK_BARS + 5)
+            if df is not None and not df.empty:
+                df = _drop_incomplete_bar(df, config.TIMEFRAME)
+                r1 = np.log(df["close"] / df["close"].shift(1))
+                returns[sym] = pd.Series(r1.values, index=df["timestamp"].values, name=sym)
+        except Exception:
+            pass
+    if len(returns) < 2:
+        return None
+    # Time-aligned join (not position-aligned) — matches prepare.py path
+    ret_df = pd.DataFrame(returns)
+    return ret_df.corr()
+
+
 def _result(action, symbol, **kwargs):
     """Build cycle result dict for structured summary."""
     return {"action": action, "symbol": symbol, **kwargs}
@@ -33,7 +56,8 @@ def _entry_skip(symbol, reason):
 
 async def process_symbol(symbol: str, exec_, state: dict,
                          model_data: dict, btc_df: pd.DataFrame, macro_df: pd.DataFrame = None,
-                         exit_lock: asyncio.Lock = None, btc_enriched: pd.DataFrame = None):
+                         exit_lock: asyncio.Lock = None, btc_enriched: pd.DataFrame = None,
+                         corr_matrix=None, btc_dvol_df: pd.DataFrame = None):
     """Process one symbol: check exits, then check for new entry."""
     md = model_data.get(symbol)
     if md is None:
@@ -217,6 +241,16 @@ async def process_symbol(symbol: str, exec_, state: dict,
     if bucket_count >= config.MAX_PER_BUCKET:
         return _entry_skip(symbol, f"bucket_{bucket}")
 
+    # Dynamic correlation guard
+    if corr_matrix is not None and positions:
+        active_syms = list(positions.keys())
+        corrs = [abs(float(corr_matrix.loc[symbol, s]))
+                 for s in active_syms
+                 if symbol in corr_matrix.index and s in corr_matrix.columns]
+        corrs = [c for c in corrs if np.isfinite(c)]
+        if corrs and np.mean(corrs) > config.CORR_ENTRY_THRESHOLD:
+            return _entry_skip(symbol, "corr_guard")
+
     # ── Cooldown check (time-based, matches bar-based cooldown in backtest) ──
     cd_expiry = cooldowns.get(symbol)
     if cd_expiry:
@@ -230,7 +264,7 @@ async def process_symbol(symbol: str, exec_, state: dict,
 
     # ── Per-symbol AUC auto-disable ──
     from monitoring import check_symbol_auc
-    sym_aucs = check_symbol_auc(state, min_samples=50)
+    sym_aucs = check_symbol_auc(state, min_samples=config.AUC_MIN_SAMPLES_SYMBOL)
     sym_auc_info = sym_aucs.get(symbol)
     if sym_auc_info and sym_auc_info.get("auc") is not None and sym_auc_info["auc"] < config.AUC_HALT_THRESHOLD:
         logger.info("%s: AUC=%.3f < %.2f over %d trades, skipping entry",
@@ -246,7 +280,8 @@ async def process_symbol(symbol: str, exec_, state: dict,
             logger.warning("%s: model is %d days old -- consider retraining", symbol, age_days)
 
     # ── Fetch full data for signal generation ──
-    data = await fetch_symbol_data(symbol, exec_, btc_df, macro_df, btc_enriched=btc_enriched)
+    data = await fetch_symbol_data(symbol, exec_, btc_df, macro_df, btc_enriched=btc_enriched,
+                                    btc_dvol_df=btc_dvol_df)
     if data is None:
         return _entry_skip(symbol, "fetch_failed")
     df_feat, all_feature_cols = data

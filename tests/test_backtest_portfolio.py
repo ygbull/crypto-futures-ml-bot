@@ -9,51 +9,26 @@ import pandas as pd
 import config
 
 
-def test_gap_days_do_not_produce_zero_returns():
-    """Bug 5: The daily return tracking loop must NOT update prev_day_equity
-    inside the while loop, which would produce artificial zero-return entries
-    on gap days, diluting vol estimates and inflating position sizes up to 2x."""
-    portfolio_path = os.path.join(os.path.dirname(__file__), '..', 'backtesting', 'portfolio.py')
-    with open(portfolio_path) as f:
-        src = f.read()
+def test_gap_days_produce_correct_zero_returns():
+    """F1: Gap days with no exits should have 0.0 return; days with exits should be non-zero."""
+    from backtesting.portfolio import run_portfolio_backtest
 
-    # The buggy pattern is: while loop with prev_day_equity = equity INSIDE the loop
-    # After fix: prev_day_equity should only be updated ONCE per gap, outside the while
-    # Check that there's no while loop containing both daily_portfolio_returns.append
-    # and prev_day_equity = equity (which causes zero returns on subsequent days)
-    lines = src.split('\n')
-    in_while_loop = False
-    has_append_in_while = False
-    has_prev_update_in_while = False
-    while_indent = 0
-
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith('while day') and 'current_day' in stripped:
-            in_while_loop = True
-            while_indent = len(line) - len(line.lstrip())
-            has_append_in_while = False
-            has_prev_update_in_while = False
-            continue
-
-        if in_while_loop:
-            # Check if we've left the while block (dedented)
-            if stripped and not stripped.startswith('#'):
-                current_indent = len(line) - len(line.lstrip())
-                if current_indent <= while_indent:
-                    in_while_loop = False
-                    continue
-
-            if 'daily_portfolio_returns.append' in stripped:
-                has_append_in_while = True
-            if 'prev_day_equity' in stripped and '=' in stripped and 'equity' in stripped:
-                has_prev_update_in_while = True
-
-    assert not (has_append_in_while and has_prev_update_in_while), (
-        "Bug 5: backtest_portfolio.py has prev_day_equity = equity INSIDE the "
-        "while day loop. This produces artificial zero-return entries on gap days, "
-        "diluting vol estimates and inflating position sizes up to 2x."
-    )
+    candidates = [
+        {"symbol": "SOL/USDT", "signal_time": pd.Timestamp("2024-01-01"),
+         "exit_time": pd.Timestamp("2024-01-03T10:00:00"),
+         "direction": 1, "edge": 0.1, "net_r": 0.02, "mae": 0.0,
+         "exit_reason": "TP", "bars_held": 24, "bar_mtm": {}, "daily_mtm": {}},
+        {"symbol": "ADA/USDT", "signal_time": pd.Timestamp("2024-01-10"),
+         "exit_time": pd.Timestamp("2024-01-10T06:00:00"),
+         "direction": 1, "edge": 0.1, "net_r": 0.005, "mae": 0.0,
+         "exit_reason": "TP", "bars_held": 24, "bar_mtm": {}, "daily_mtm": {}},
+    ]
+    result = run_portfolio_backtest(candidates, sizing="fractional")
+    rets = result["_daily_portfolio_returns"]
+    nonzero = [i for i, r in enumerate(rets) if r != 0.0]
+    assert any(i <= 3 for i in nonzero), f"Exit PnL should settle by day 3, nonzero at {nonzero}"
+    zero_count = sum(1 for r in rets if r == 0.0)
+    assert zero_count >= 5, f"Gap days 4-9 should be 0.0, got {zero_count} zeros"
 
 
 def test_btc_regime_non_unknown_when_btc_not_in_symbols():
@@ -133,3 +108,155 @@ def test_prepare_main_prepares_btc_when_not_in_symbols(monkeypatch):
     assert "BTC/USDT" in prepared_symbols, (
         f"BTC/USDT not prepared. Prepared: {prepared_symbols}"
     )
+
+
+# ── F1: Vol targeting must use one-return-per-calendar-day ──
+
+def test_daily_returns_one_per_calendar_day():
+    """F1: Vol targeting deque must have one entry per calendar day, including gap days."""
+    from backtesting.portfolio import run_portfolio_backtest
+
+    candidates = []
+    for day_offset in [0, 5, 10]:
+        ts = pd.Timestamp("2024-01-01") + pd.Timedelta(days=day_offset)
+        candidates.append({
+            "symbol": "SOL/USDT", "signal_time": ts,
+            "exit_time": ts + pd.Timedelta(hours=6),
+            "direction": 1, "edge": 0.1, "net_r": 0.005,
+            "mae": 0.0, "exit_reason": "TP", "bars_held": 24,
+            "bar_mtm": {}, "daily_mtm": {},
+        })
+    result = run_portfolio_backtest(candidates, sizing="fractional")
+    daily_rets = result.get("_daily_portfolio_returns", [])
+    assert len(daily_rets) >= 10, f"Expected ~10 daily returns (days 1-10), got {len(daily_rets)}"
+
+
+def test_exact_daily_return_vector():
+    """F1: Deterministic test verifying exact daily return sequence."""
+    from backtesting.portfolio import run_portfolio_backtest
+
+    candidates = [
+        {"symbol": "SOL/USDT", "signal_time": pd.Timestamp("2024-01-01T09:00"),
+         "exit_time": pd.Timestamp("2024-01-03T15:00"),
+         "direction": 1, "edge": 0.1, "net_r": 0.02, "mae": 0.0,
+         "exit_reason": "TP", "bars_held": 24, "bar_mtm": {}, "daily_mtm": {}},
+        {"symbol": "ADA/USDT", "signal_time": pd.Timestamp("2024-01-07T10:00"),
+         "exit_time": pd.Timestamp("2024-01-07T16:00"),
+         "direction": 1, "edge": 0.1, "net_r": 0.01, "mae": 0.0,
+         "exit_reason": "TP", "bars_held": 24, "bar_mtm": {}, "daily_mtm": {}},
+    ]
+    result = run_portfolio_backtest(candidates, initial_equity=1000.0, sizing="fractional")
+    rets = result["_daily_portfolio_returns"]
+    # Expected: [0.0, 0.0, nonzero, 0.0, 0.0, 0.0, nonzero]
+    #            day1  day2  day3    day4  day5  day6  day7
+    assert len(rets) == 7, f"Expected 7 daily returns (days 1-7), got {len(rets)}"
+    assert rets[0] == 0.0, f"Day 1 (entry only, no exit): {rets[0]}"
+    assert rets[1] == 0.0, f"Day 2 (position open): {rets[1]}"
+    assert rets[2] != 0.0, f"Day 3 (SOL exit): should be nonzero, got {rets[2]}"
+    assert rets[3] == 0.0, f"Day 4 (no activity): {rets[3]}"
+    assert rets[4] == 0.0, f"Day 5 (no activity): {rets[4]}"
+    assert rets[5] == 0.0, f"Day 6 (no activity): {rets[5]}"
+    assert rets[6] != 0.0, f"Day 7 (ADA exit): should be nonzero, got {rets[6]}"
+
+
+# ── F5: Dynamic correlation guard ──
+
+def test_dynamic_corr_rejects_high_correlation():
+    """F5: Entry rejected when avg correlation with open positions > threshold."""
+    from backtesting.portfolio import _check_dynamic_corr
+    corr_df = pd.DataFrame([
+        {"timestamp": pd.Timestamp("2024-01-01"), "symbol_a": "ADA/USDT",
+         "symbol_b": "SOL/USDT", "correlation": 0.95},
+    ])
+    active = [{"symbol": "SOL/USDT"}]
+    assert not _check_dynamic_corr("ADA/USDT", active, corr_df,
+                                    pd.Timestamp("2024-01-02"))
+
+
+def test_dynamic_corr_allows_low_correlation():
+    """F5: Entry allowed when correlation is below threshold."""
+    from backtesting.portfolio import _check_dynamic_corr
+    corr_df = pd.DataFrame([
+        {"timestamp": pd.Timestamp("2024-01-01"), "symbol_a": "ADA/USDT",
+         "symbol_b": "DOGE/USDT", "correlation": 0.3},
+    ])
+    active = [{"symbol": "DOGE/USDT"}]
+    assert _check_dynamic_corr("ADA/USDT", active, corr_df,
+                                pd.Timestamp("2024-01-02"))
+
+
+def test_dynamic_corr_fallback_when_no_data():
+    """F5: Missing correlation data should allow entry (fallback to static buckets)."""
+    from backtesting.portfolio import _check_dynamic_corr
+    assert _check_dynamic_corr("ADA/USDT", [{"symbol": "SOL/USDT"}], None,
+                                pd.Timestamp("2024-01-02"))
+
+
+def test_dynamic_corr_no_active_positions():
+    """F5: No active positions should allow entry."""
+    from backtesting.portfolio import _check_dynamic_corr
+    corr_df = pd.DataFrame([
+        {"timestamp": pd.Timestamp("2024-01-01"), "symbol_a": "ADA/USDT",
+         "symbol_b": "SOL/USDT", "correlation": 0.95},
+    ])
+    assert _check_dynamic_corr("ADA/USDT", [], corr_df,
+                                pd.Timestamp("2024-01-02"))
+
+
+def test_dynamic_corr_all_nan_allows_entry():
+    """F5: All-NaN correlations → no usable data → entry allowed."""
+    from backtesting.portfolio import _check_dynamic_corr
+    corr_df = pd.DataFrame([
+        {"timestamp": pd.Timestamp("2024-01-01"), "symbol_a": "ADA/USDT",
+         "symbol_b": "SOL/USDT", "correlation": float("nan")},
+    ])
+    active = [{"symbol": "SOL/USDT"}]
+    # After NaN filtering, corrs is empty → falls through to allow
+    assert _check_dynamic_corr("ADA/USDT", active, corr_df,
+                                pd.Timestamp("2024-01-02"))
+
+
+def test_dynamic_corr_mixed_nan_high_blocks():
+    """F5: [NaN, 0.95] → mean of finite = 0.95 → blocks entry."""
+    from backtesting.portfolio import _check_dynamic_corr
+    corr_df = pd.DataFrame([
+        {"timestamp": pd.Timestamp("2024-01-01"), "symbol_a": "ADA/USDT",
+         "symbol_b": "SOL/USDT", "correlation": float("nan")},
+        {"timestamp": pd.Timestamp("2024-01-01"), "symbol_a": "ADA/USDT",
+         "symbol_b": "DOGE/USDT", "correlation": 0.95},
+    ])
+    active = [{"symbol": "SOL/USDT"}, {"symbol": "DOGE/USDT"}]
+    # Verify the expected mean exceeds threshold (breaks if filter removed or threshold changed)
+    assert np.mean([0.95]) > config.CORR_ENTRY_THRESHOLD
+    assert not _check_dynamic_corr("ADA/USDT", active, corr_df,
+                                    pd.Timestamp("2024-01-02"))
+
+
+def test_dynamic_corr_mixed_nan_low_allows():
+    """F5: [NaN, 0.3, 0.2] → mean of finite = 0.25 → entry allowed."""
+    from backtesting.portfolio import _check_dynamic_corr
+    corr_df = pd.DataFrame([
+        {"timestamp": pd.Timestamp("2024-01-01"), "symbol_a": "ADA/USDT",
+         "symbol_b": "SOL/USDT", "correlation": float("nan")},
+        {"timestamp": pd.Timestamp("2024-01-01"), "symbol_a": "ADA/USDT",
+         "symbol_b": "DOGE/USDT", "correlation": 0.3},
+        {"timestamp": pd.Timestamp("2024-01-01"), "symbol_a": "ADA/USDT",
+         "symbol_b": "LINK/USDT", "correlation": 0.2},
+    ])
+    active = [{"symbol": "SOL/USDT"}, {"symbol": "DOGE/USDT"}, {"symbol": "LINK/USDT"}]
+    # Verify the expected mean is below threshold (breaks if filter removed or threshold changed)
+    assert np.mean([0.3, 0.2]) <= config.CORR_ENTRY_THRESHOLD
+    assert _check_dynamic_corr("ADA/USDT", active, corr_df,
+                                pd.Timestamp("2024-01-02"))
+
+
+def test_dynamic_corr_no_matching_pairs_allows_entry():
+    """F5: corr_df exists but no pair rows match → empty corrs → entry allowed."""
+    from backtesting.portfolio import _check_dynamic_corr
+    corr_df = pd.DataFrame([
+        {"timestamp": pd.Timestamp("2024-01-01"), "symbol_a": "BNB/USDT",
+         "symbol_b": "XRP/USDT", "correlation": 0.95},
+    ])
+    active = [{"symbol": "SOL/USDT"}]
+    assert _check_dynamic_corr("ADA/USDT", active, corr_df,
+                                pd.Timestamp("2024-01-02"))

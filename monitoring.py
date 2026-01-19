@@ -15,11 +15,13 @@ logger = logging.getLogger("bot.monitor")
 RETRAIN_FLAG = os.path.join(config.LOG_DIR, "RETRAIN_NEEDED")
 
 
-def compute_rolling_auc(predictions, min_samples=30):
+def compute_rolling_auc(predictions, min_samples=None):
     """
     Compute AUC from list of (predicted_prob, actual_outcome) tuples.
     Returns AUC or None if insufficient data.
     """
+    if min_samples is None:
+        min_samples = config.AUC_MIN_SAMPLES_GLOBAL
     if len(predictions) < min_samples:
         return None
 
@@ -87,21 +89,23 @@ def record_prediction(state, prob, outcome, symbol=None):
     preds = monitoring.setdefault("predictions", [])
     preds.append([float(prob), int(outcome)])
 
-    # Keep last 200 predictions
-    if len(preds) > 200:
-        monitoring["predictions"] = preds[-200:]
+    # Keep last AUC_BUFFER_GLOBAL predictions
+    if len(preds) > config.AUC_BUFFER_GLOBAL:
+        monitoring["predictions"] = preds[-config.AUC_BUFFER_GLOBAL:]
 
     # Per-symbol tracking
     if symbol:
         key = f"predictions_{symbol.replace('/', '_')}"
         sym_preds = monitoring.setdefault(key, [])
         sym_preds.append([float(prob), int(outcome)])
-        if len(sym_preds) > 100:
-            monitoring[key] = sym_preds[-100:]
+        if len(sym_preds) > config.AUC_BUFFER_SYMBOL:
+            monitoring[key] = sym_preds[-config.AUC_BUFFER_SYMBOL:]
 
 
-def check_symbol_auc(state, min_samples=30):
+def check_symbol_auc(state, min_samples=None):
     """Return per-symbol AUC breakdown. Used for auto-disable decisions."""
+    if min_samples is None:
+        min_samples = config.AUC_MIN_SAMPLES_SYMBOL
     monitoring = state.get("monitoring", {})
     results = {}
     for key, preds in monitoring.items():

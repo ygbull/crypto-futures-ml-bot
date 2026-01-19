@@ -20,8 +20,8 @@ def test_rolling_auc_insufficient_data():
 
 def test_rolling_auc_perfect_model():
     """Perfect predictions should give AUC = 1.0."""
-    preds = [[0.9, 1]] * 20 + [[0.1, 0]] * 20
-    auc = compute_rolling_auc(preds, min_samples=30)
+    preds = [[0.9, 1]] * 55 + [[0.1, 0]] * 55
+    auc = compute_rolling_auc(preds)  # uses new default min_samples=100
     assert auc is not None
     assert auc > 0.99
 
@@ -62,30 +62,29 @@ def test_record_prediction_per_symbol():
     assert len(monitoring["predictions_SOL_USDT"]) == 1
 
 
-def test_record_prediction_caps_at_200():
-    """Global predictions should be capped at 200."""
+def test_record_prediction_caps_at_500():
+    """Global predictions should be capped at 500."""
+    state = {}
+    for i in range(600):
+        record_prediction(state, 0.5, i % 2)
+    assert len(state["monitoring"]["predictions"]) == 500
+
+
+def test_record_prediction_per_symbol_caps_at_200():
+    """Per-symbol predictions should be capped at 200."""
     state = {}
     for i in range(250):
-        record_prediction(state, 0.5, i % 2)
-    assert len(state["monitoring"]["predictions"]) == 200
-
-
-def test_record_prediction_per_symbol_caps_at_100():
-    """Per-symbol predictions should be capped at 100."""
-    state = {}
-    for i in range(150):
         record_prediction(state, 0.5, i % 2, symbol="BTC/USDT")
-    assert len(state["monitoring"]["predictions_BTC_USDT"]) == 100
+    assert len(state["monitoring"]["predictions_BTC_USDT"]) == 200
 
 
 def test_check_auc_alert_below_threshold():
     """Should set alert=True when AUC < threshold."""
-    state = {"monitoring": {"predictions": [[0.5, np.random.randint(0, 2)] for _ in range(100)]}}
     np.random.seed(42)
     # Random predictions -> AUC ~ 0.5, which is below 0.52
-    state["monitoring"]["predictions"] = [
-        [float(np.random.uniform(0, 1)), int(np.random.randint(0, 2))] for _ in range(100)
-    ]
+    state = {"monitoring": {"predictions": [
+        [float(np.random.uniform(0, 1)), int(np.random.randint(0, 2))] for _ in range(200)
+    ]}}
     result = check_auc_alert(state)
     # May or may not trigger depending on random seed, so just check structure
     assert "auc" in result
@@ -96,8 +95,8 @@ def test_check_auc_alert_below_threshold():
 def test_check_symbol_auc():
     """Should return per-symbol AUC breakdown."""
     state = {"monitoring": {
-        "predictions_BTC_USDT": [[0.9, 1]] * 20 + [[0.1, 0]] * 20,
-        "predictions_SOL_USDT": [[0.5, 1]] * 20 + [[0.5, 0]] * 10,
+        "predictions_BTC_USDT": [[0.9, 1]] * 30 + [[0.1, 0]] * 30,
+        "predictions_SOL_USDT": [[0.5, 1]] * 30 + [[0.5, 0]] * 20,
     }}
     result = check_symbol_auc(state)
     assert "BTC/USDT" in result
@@ -131,3 +130,27 @@ def test_feature_drift_missing_column():
     df = pd.DataFrame({"feat_a": [1.0]})
     alerts = check_feature_drift(df, ["feat_a", "feat_b"])
     assert any("MISSING" in a for a in alerts)
+
+
+# ── F7: Updated buffer sizes and min_samples ──
+
+def test_rolling_auc_default_min_samples_100():
+    """F7: With 99 predictions, should return None (below new default of 100)."""
+    preds = [[0.9, 1]] * 50 + [[0.1, 0]] * 49
+    assert compute_rolling_auc(preds) is None  # 99 < 100
+
+
+def test_rolling_auc_with_100_samples():
+    """F7: With exactly 100 predictions, should return a value."""
+    preds = [[0.9, 1]] * 50 + [[0.1, 0]] * 50
+    auc = compute_rolling_auc(preds)
+    assert auc is not None and auc > 0.9
+
+
+def test_check_symbol_auc_default_min_samples_50():
+    """F7: Per-symbol AUC default min_samples should be 50."""
+    state = {"monitoring": {
+        "predictions_BTC_USDT": [[0.9, 1]] * 25 + [[0.1, 0]] * 24,  # 49 < 50
+    }}
+    result = check_symbol_auc(state)
+    assert result["BTC/USDT"]["auc"] is None  # below threshold

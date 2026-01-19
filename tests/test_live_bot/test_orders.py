@@ -564,3 +564,133 @@ async def test_entry_dry_run_returns_maker_fee():
 
     assert result is not None
     assert result["entry_fee"] == config.FEE_MAKER
+
+
+# ── Bug 7: Orphaned partial fill cleanup tests ──
+
+
+@pytest.mark.asyncio
+async def test_entry_partial_fill_market_fail_closes_orphan():
+    """Bug 7: Partial limit fill + market failure → must close orphaned partial."""
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    # Limit order placed; reduceOnly close should be attempted on orphan
+    mock_exchange.create_order = AsyncMock(side_effect=[
+        {"id": "order123"},  # limit order
+        ConnectionError("market order failed"),  # market fallback fails → outer except
+        None,  # reduceOnly close (success)
+    ])
+    mock_exchange.fetch_order = AsyncMock(side_effect=[
+        {"status": "open", "filled": 0, "average": None},  # poll 1
+        {"status": "open", "filled": 0, "average": None},  # poll 2
+        {"status": "open", "filled": 0, "average": None},  # poll 3
+        {"status": "open", "filled": 0, "average": None},  # poll 4
+        {"status": "open", "filled": 0, "average": None},  # poll 5
+        {"status": "canceled", "filled": 0.5, "average": 50000.0},  # re-fetch after cancel
+        {"status": "canceled", "filled": 0.5, "average": 50000.0},  # post-cancel verify
+    ])
+    mock_exchange.cancel_order = AsyncMock()
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("live.orders.notify", new_callable=AsyncMock) as mock_notify:
+            result = await live_bot.execute_entry("BTC/USDT", 1, 50000.0, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is None
+    # Verify reduceOnly close was attempted (third create_order call)
+    assert mock_exchange.create_order.await_count >= 3
+    last_create = mock_exchange.create_order.call_args_list[-1]
+    # Check reduceOnly param
+    assert "reduceOnly" in str(last_create)
+
+
+@pytest.mark.asyncio
+async def test_entry_partial_fill_close_also_fails_alerts():
+    """Bug 7: Partial fill + market fail + close fail → CRITICAL alert."""
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    mock_exchange.create_order = AsyncMock(side_effect=[
+        {"id": "order123"},  # limit
+        ConnectionError("market failed"),  # market fallback fails
+        ConnectionError("close also failed"),  # reduceOnly close also fails
+    ])
+    mock_exchange.fetch_order = AsyncMock(side_effect=[
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "canceled", "filled": 0.5, "average": 50000.0},
+        {"status": "canceled", "filled": 0.5, "average": 50000.0},  # post-cancel verify
+    ])
+    mock_exchange.cancel_order = AsyncMock()
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("live.orders.notify", new_callable=AsyncMock) as mock_notify:
+            result = await live_bot.execute_entry("BTC/USDT", 1, 50000.0, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is None
+    # Verify CRITICAL alert about partial fill
+    critical_calls = [c for c in mock_notify.call_args_list
+                      if "CRITICAL" in str(c) and "partial" in str(c).lower()]
+    assert len(critical_calls) >= 1, \
+        f"Expected CRITICAL partial fill alert, got: {[str(c) for c in mock_notify.call_args_list]}"
+
+
+@pytest.mark.asyncio
+async def test_entry_no_partial_fill_market_fail_no_close():
+    """Bug 7: Zero fill + market failure → no reduceOnly close attempt."""
+    mock_exchange = MagicMock()
+    mock_exchange.fetch_ticker = AsyncMock(return_value={
+        "last": 50000.0, "bid": 49990.0, "ask": 50010.0,
+    })
+    mock_exchange.create_order = AsyncMock(side_effect=[
+        {"id": "order123"},  # limit
+        ConnectionError("market failed"),  # market fallback fails
+    ])
+    mock_exchange.fetch_order = AsyncMock(side_effect=[
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "open", "filled": 0, "average": None},
+        {"status": "canceled", "filled": 0, "average": None},
+        {"status": "canceled", "filled": 0, "average": None},  # post-cancel verify
+    ])
+    mock_exchange.cancel_order = AsyncMock()
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("live.orders.notify", new_callable=AsyncMock) as mock_notify:
+            result = await live_bot.execute_entry("BTC/USDT", 1, 50000.0, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is None
+    # Only 2 create_order calls: limit + market. No reduceOnly close.
+    assert mock_exchange.create_order.await_count == 2
+    # No CRITICAL about partial fill
+    partial_criticals = [c for c in mock_notify.call_args_list
+                         if "CRITICAL" in str(c) and "partial" in str(c).lower()]
+    assert len(partial_criticals) == 0

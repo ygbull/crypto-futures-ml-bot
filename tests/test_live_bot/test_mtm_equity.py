@@ -371,3 +371,40 @@ def test_process_symbol_uses_mtm_for_sizing():
     assert 'mtm_eq * config.FRAC_PER_TRADE' in source or \
            'mtm_eq * kelly_frac' in source, \
         "Sizing should use mtm_eq, not state['equity']"
+
+
+def test_vol_targeting_day_return_uses_mtm():
+    """Bug 3: _record_daily_return should use MTM equity for daily returns."""
+    from unittest.mock import patch
+    from live.bot import _record_daily_return
+
+    state = {
+        "equity": 10000.0,
+        "positions": {
+            "SOL/USDT": {
+                "entry_price": 100.0, "last_price": 110.0,
+                "direction": 1, "bet_amt": 5000.0,
+            }
+        },
+        "last_equity_date": "2026-04-03",
+        "prev_day_equity": 10000.0,
+    }
+
+    # MTM = 10000 + 5000 * 1 * (110 - 100) / 100 = 10000 + 500 = 10500
+    mtm_eq = 10500.0
+
+    # Mock datetime.now to return 2026-04-04 (next day)
+    from datetime import datetime, timezone
+    mock_now = datetime(2026, 4, 4, 12, 0, 0, tzinfo=timezone.utc)
+    with patch("live.bot.datetime") as mock_dt:
+        mock_dt.now.return_value = mock_now
+        mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+        _record_daily_return(state, mtm_eq)
+
+    # Day return should use MTM: (10500 - 10000) / 10000 = 0.05
+    assert len(state.get("daily_returns", [])) == 1
+    assert abs(state["daily_returns"][0] - 0.05) < 1e-10, \
+        f"Expected 0.05, got {state['daily_returns'][0]}"
+    # prev_day_equity should be set to MTM, not realized
+    assert state["prev_day_equity"] == 10500.0
+    assert state["last_equity_date"] == "2026-04-04"

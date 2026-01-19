@@ -107,37 +107,19 @@ async def fetch_cross_exchange_ohlcv(
     return results
 
 
-async def fetch_dvol(
-        self, currency: str = "BTC", resolution: int = 3600,
-        limit: int = 5000, sleep_s: float = 0.3,
-) -> pd.DataFrame:
-    """Fetch DVOL (crypto VIX) from Deribit public API. No auth needed."""
-    cache_file = os.path.join(CACHE_DIR, f"dvol_{currency.lower()}.csv")
-    if self._cache_only:
-        cached = await _load_cache_async(cache_file)
-        return cached if not cached.empty else pd.DataFrame(columns=["timestamp", "dvol"])
+async def _fetch_dvol_range(currency, resolution, start_ms, end_ms, sleep_s):
+    """Fetch DVOL in 30-day chunks from start_ms to end_ms. Returns list of [ts_ms, dvol]."""
     import aiohttp
-    cached_df = await _load_cache_async(cache_file)
-
-    now_ms = int(pd.Timestamp.utcnow().timestamp() * 1000)
-    fetch_since = now_ms - (limit * resolution * 1000)
-
-    if not cached_df.empty:
-        last_ts = int(cached_df["timestamp"].max().timestamp() * 1000)
-        fetch_since = last_ts + 1
-        logger.debug("Cache: %d DVOL records", len(cached_df))
-
-    all_rows = []
-    cur_since = fetch_since
+    rows = []
+    cur = start_ms
     base_url = "https://www.deribit.com/api/v2/public/get_volatility_index_data"
-
     async with aiohttp.ClientSession() as session:
-        while cur_since < now_ms:
-            chunk_end = min(cur_since + 30 * 24 * 3600 * 1000, now_ms)
+        while cur < end_ms:
+            chunk_end = min(cur + 30 * 24 * 3600 * 1000, end_ms)
             params = {
                 "currency": currency,
                 "resolution": str(resolution),
-                "start_timestamp": str(cur_since),
+                "start_timestamp": str(cur),
                 "end_timestamp": str(chunk_end),
             }
             try:
@@ -147,22 +129,70 @@ async def fetch_dvol(
             except Exception as e:
                 logger.warning("DVOL fetch failed: %s", e)
                 break
-
             if not candles:
-                cur_since = chunk_end + 1
+                cur = chunk_end + 1
                 continue
-
             for c in candles:
                 ts = int(c[0])
                 dvol_close = float(c[4])
-                if all_rows and ts <= all_rows[-1][0]:
+                if rows and ts <= rows[-1][0]:
                     continue
-                all_rows.append([ts, dvol_close])
-
-            cur_since = chunk_end + 1
-            if cur_since < now_ms:
+                rows.append([ts, dvol_close])
+            cur = chunk_end + 1
+            if cur < end_ms:
                 await asyncio.sleep(sleep_s)
+    return rows
 
+
+async def fetch_dvol(
+        self, currency: str = "BTC", resolution: int = 3600,
+        limit: int = 5000, sleep_s: float = 0.3,
+) -> pd.DataFrame:
+    """Fetch DVOL (crypto VIX) from Deribit public API. No auth needed.
+
+    Supports backfill: if cache starts later than the target window, older
+    data is fetched first. Cache on disk stores the full history; returned
+    DataFrame is trimmed to the most recent ``limit`` rows.
+    """
+    cache_file = os.path.join(CACHE_DIR, f"dvol_{currency.lower()}.csv")
+    if self._cache_only:
+        cached = await _load_cache_async(cache_file)
+        if cached.empty:
+            return pd.DataFrame(columns=["timestamp", "dvol"])
+        return cached.sort_values("timestamp").tail(limit).reset_index(drop=True)
+
+    cached_df = await _load_cache_async(cache_file)
+
+    now_ms = int(pd.Timestamp.utcnow().timestamp() * 1000)
+    target_start = now_ms - (limit * resolution * 1000)
+
+    all_rows = []
+
+    if not cached_df.empty:
+        last_ts = int(cached_df["timestamp"].max().timestamp() * 1000)
+        cache_start_ms = int(cached_df["timestamp"].min().timestamp() * 1000)
+        logger.debug("Cache: %d DVOL records", len(cached_df))
+
+        # Backfill: fetch older data if cache doesn't cover target_start
+        if cache_start_ms > target_start:
+            logger.info("DVOL %s backfill: cache starts %s, target %s",
+                        currency, cached_df["timestamp"].min(),
+                        pd.Timestamp(target_start, unit="ms", tz="UTC"))
+            backfill = await _fetch_dvol_range(
+                currency, resolution, target_start, cache_start_ms, sleep_s)
+            all_rows.extend(backfill)
+
+        # Forward fetch from last cached timestamp
+        forward = await _fetch_dvol_range(
+            currency, resolution, last_ts + 1, now_ms, sleep_s)
+        all_rows.extend(forward)
+    else:
+        # No cache — fetch full range
+        full = await _fetch_dvol_range(
+            currency, resolution, target_start, now_ms, sleep_s)
+        all_rows.extend(full)
+
+    # Build new DataFrame
     if all_rows:
         new_df = pd.DataFrame(all_rows, columns=["timestamp", "dvol"])
         new_df["timestamp"] = pd.to_datetime(new_df["timestamp"], unit="ms", utc=True)
@@ -170,11 +200,17 @@ async def fetch_dvol(
     else:
         new_df = pd.DataFrame()
 
+    # Merge with cache, deduplicate, save FULL cache to disk
     df = pd.concat([cached_df, new_df], ignore_index=True) if not cached_df.empty or not new_df.empty else pd.DataFrame(columns=["timestamp", "dvol"])
     if not df.empty:
         df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
         if all_rows:
             await _save_cache_async(df, cache_file)
+
+    # Return trimmed to limit rows (cache on disk stays complete)
+    if not df.empty:
+        df = df.tail(limit).reset_index(drop=True)
+
     return df
 
 

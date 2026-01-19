@@ -44,6 +44,75 @@ def _bar_mtm_at(bar_mtm_keys, bar_mtm, ts):
     return 0.0
 
 
+def _settle_exits(active, equity, completed, cooldown_until,
+                   recent_trade_returns, bar_minutes, up_to_ts):
+    """Settle positions whose exit_time <= up_to_ts.
+    Mutates completed, cooldown_until, recent_trade_returns in place.
+    Returns (still_active, updated_equity)."""
+    still = []
+    for pos in active:
+        if pd.Timestamp(up_to_ts) >= pd.Timestamp(pos["exit_time"]):
+            pnl = pos["bet_amt"] * pos["net_r"]
+            equity += pnl
+            completed.append({
+                "symbol": pos["symbol"],
+                "entry_t": str(pos["signal_time"]),
+                "exit_t": str(pos["exit_time"]),
+                "dir": "L" if pos["direction"] == 1 else "S",
+                "net_r": pos["net_r"], "pnl_usd": pnl, "equity": equity,
+                "bet_amt": pos["bet_amt"],
+                "exit_reason": pos["exit_reason"],
+                "bars_held": pos["bars_held"],
+                "regime": pos.get("regime", "unknown"),
+                "daily_mtm": pos.get("daily_mtm", {}),
+            })
+            cooldown_until[pos["symbol"]] = pd.Timestamp(pos["exit_time"]) + pd.Timedelta(
+                minutes=config.COOLDOWN_BARS * bar_minutes
+            )
+            recent_trade_returns.append(pos["net_r"])
+        else:
+            still.append(pos)
+    return still, equity
+
+
+def _load_corr_matrix():
+    """Load pre-computed correlation matrix for dynamic correlation guard."""
+    path = f"{config.PREPARED_DIR}/correlation_matrix.parquet"
+    if os.path.exists(path):
+        return pd.read_parquet(path)
+    return None
+
+
+def _check_dynamic_corr(symbol, active, corr_df, ts):
+    """Return True if entry is allowed (avg |corr| with open positions <= threshold).
+    Falls back to allowing entry if no correlation data is available."""
+    if corr_df is None or corr_df.empty or not active:
+        return True
+    active_symbols = [a["symbol"] for a in active]
+    # Ensure tz-compatible comparison (corr_df may have UTC timestamps)
+    ts_cmp = pd.Timestamp(ts)
+    if corr_df["timestamp"].dt.tz is not None and ts_cmp.tz is None:
+        ts_cmp = ts_cmp.tz_localize("UTC")
+    recent = corr_df[corr_df["timestamp"] <= ts_cmp]
+    if recent.empty:
+        return True
+    latest_ts = recent["timestamp"].max()
+    latest = recent[recent["timestamp"] == latest_ts]
+    corrs = []
+    for active_sym in active_symbols:
+        pair = latest[
+            ((latest["symbol_a"] == symbol) & (latest["symbol_b"] == active_sym)) |
+            ((latest["symbol_a"] == active_sym) & (latest["symbol_b"] == symbol))
+        ]
+        if not pair.empty:
+            c = abs(float(pair.iloc[0]["correlation"]))
+            if np.isfinite(c):
+                corrs.append(c)
+    if not corrs:
+        return True
+    return np.mean(corrs) <= config.CORR_ENTRY_THRESHOLD
+
+
 def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"):
     """
     Walk through candidates chronologically, applying portfolio constraints.
@@ -60,6 +129,9 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
     cooldown_until = {}  # symbol -> earliest next entry time
     bar_minutes = config.BAR_MINUTES
 
+    # Dynamic correlation guard
+    corr_df = _load_corr_matrix()
+
     # Mark-to-market drawdown tracking
     mtm_worst = 0.0
 
@@ -73,33 +145,33 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
         ts = cand["signal_time"]
         current_day = pd.Timestamp(ts).normalize()
 
-        # Close positions that have exited by now (BEFORE daily return tracking)
-        still_active = []
-        for pos in active:
-            if ts >= pos["exit_time"]:
-                pnl = pos["bet_amt"] * pos["net_r"]
-                equity += pnl
-                # DO NOT update peak here — still_active is incomplete
-                completed.append({
-                    "symbol": pos["symbol"],
-                    "entry_t": str(pos["signal_time"]),
-                    "exit_t": str(pos["exit_time"]),
-                    "dir": "L" if pos["direction"] == 1 else "S",
-                    "net_r": pos["net_r"], "pnl_usd": pnl, "equity": equity,
-                    "bet_amt": pos["bet_amt"],
-                    "exit_reason": pos["exit_reason"],
-                    "bars_held": pos["bars_held"],
-                    "regime": pos.get("regime", "unknown"),
-                    "daily_mtm": pos.get("daily_mtm", {}),
-                })
-                cooldown_until[pos["symbol"]] = pos["exit_time"] + pd.Timedelta(
-                    minutes=config.COOLDOWN_BARS * bar_minutes
-                )
-                # Track trade return for Kelly sizing (strictly causal — only after exit)
-                recent_trade_returns.append(pos["net_r"])
-            else:
-                still_active.append(pos)
-        active = still_active
+        # ── Close out all COMPLETE days since last, then settle within current day ──
+        if last_equity_date is not None and current_day > last_equity_date:
+            close_day = last_equity_date
+            while close_day < current_day:
+                eod = close_day + pd.Timedelta(hours=23, minutes=59, seconds=59,
+                                               microseconds=999999)
+                active, equity = _settle_exits(active, equity, completed,
+                    cooldown_until, recent_trade_returns, bar_minutes, eod)
+                _eod_dt64 = np.datetime64(eod)
+                _unrealized = sum(
+                    pos["bet_amt"] * _bar_mtm_at(pos["_bar_mtm_keys"], pos["bar_mtm"], _eod_dt64)
+                    for pos in active
+                ) if active else 0.0
+                _mtm_eq = equity + _unrealized
+                if prev_day_equity > 0:
+                    daily_portfolio_returns.append(
+                        (_mtm_eq - prev_day_equity) / prev_day_equity)
+                prev_day_equity = _mtm_eq
+                close_day += pd.Timedelta(days=1)
+            last_equity_date = current_day
+        elif last_equity_date is None:
+            prev_day_equity = equity
+            last_equity_date = current_day
+
+        # Settle exits up to this candidate's exact timestamp (within current day)
+        active, equity = _settle_exits(active, equity, completed,
+            cooldown_until, recent_trade_returns, bar_minutes, ts)
 
         # --- MTM peak update (AFTER all exits processed, active list complete) ---
         if active:
@@ -111,15 +183,6 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
             peak_equity = max(peak_equity, equity + _unrealized_for_peak)
         else:
             peak_equity = max(peak_equity, equity)
-
-        # --- Track daily portfolio returns for vol targeting ---
-        # Record single daily return for the gap (not one per day with artificial zeros)
-        if last_equity_date is not None and current_day > last_equity_date:
-            if prev_day_equity > 0:
-                day_ret = (equity - prev_day_equity) / prev_day_equity
-                daily_portfolio_returns.append(day_ret)
-            prev_day_equity = equity
-        last_equity_date = current_day
 
         # --- Mark-to-market equity ---
         if active:
@@ -158,6 +221,10 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
         bucket = get_bucket(symbol)
         bucket_count = sum(1 for a in active if get_bucket(a["symbol"]) == bucket)
         if bucket_count >= MAX_PER_BUCKET:
+            continue
+
+        # Dynamic correlation guard
+        if not _check_dynamic_corr(symbol, active, corr_df, ts):
             continue
 
         # --- Position sizing (uses MTM equity) ---
@@ -199,6 +266,22 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
             "_bar_mtm_keys": sorted(_bar_mtm.keys()),
         })
 
+    # ── Close out the final day ──
+    if last_equity_date is not None:
+        eod = last_equity_date + pd.Timedelta(hours=23, minutes=59, seconds=59,
+                                               microseconds=999999)
+        active, equity = _settle_exits(active, equity, completed,
+            cooldown_until, recent_trade_returns, bar_minutes, eod)
+        _eod_dt64 = np.datetime64(eod)
+        _unrealized = sum(
+            pos["bet_amt"] * _bar_mtm_at(pos["_bar_mtm_keys"], pos["bar_mtm"], _eod_dt64)
+            for pos in active
+        ) if active else 0.0
+        _mtm_eq = equity + _unrealized
+        if prev_day_equity > 0:
+            daily_portfolio_returns.append(
+                (_mtm_eq - prev_day_equity) / prev_day_equity)
+
     # Close remaining active positions
     for pos in active:
         pnl = pos["bet_amt"] * pos["net_r"]
@@ -219,7 +302,7 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
     if not completed:
         return {"n_trades": 0, "net_return": 0.0, "pf": 0.0, "sharpe": 0.0,
                 "max_dd": 0.0, "mtm_dd": 0.0, "final_equity": initial_equity,
-                "win_rate": 0.0}
+                "win_rate": 0.0, "_daily_portfolio_returns": list(daily_portfolio_returns)}
 
     pnls = np.array([t["pnl_usd"] for t in completed])
     wins = pnls[pnls > 0]
@@ -280,5 +363,6 @@ def run_portfolio_backtest(all_candidates, initial_equity=1000.0, sizing="fixed"
         "win_rate": len(wins) / len(pnls),
         "trades": completed,
         "daily_returns": daily_returns,
+        "_daily_portfolio_returns": list(daily_portfolio_returns),
     }
 

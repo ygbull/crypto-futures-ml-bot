@@ -110,7 +110,8 @@ async def fetch_alt_data(exec_):
 
 
 def prepare_symbol(symbol, data, btc_df, macro_df,
-                    fear_greed_df=None, defi_tvl_df=None, blockchain_df=None):
+                    fear_greed_df=None, defi_tvl_df=None, blockchain_df=None,
+                    btc_dvol_df=None):
     """Feature engineering + labeling for one symbol. Save to parquet."""
     print(f"  Preparing {symbol}...", flush=True)
 
@@ -129,6 +130,7 @@ def prepare_symbol(symbol, data, btc_df, macro_df,
         fear_greed_df=fear_greed_df,
         defi_tvl_df=defi_tvl_df,
         blockchain_df=blockchain_df,
+        btc_dvol_df=btc_dvol_df,
     )
 
     ds = add_trend_aligned_labels(
@@ -159,6 +161,52 @@ def prepare_symbol(symbol, data, btc_df, macro_df,
         f"base rate {ds['y'].mean():.2%}"
     )
     return fname
+
+
+def compute_correlation_matrix():
+    """Compute rolling pairwise return correlations from prepared data.
+    Saved to prepared/correlation_matrix.parquet for backtest use."""
+    from utils import symbol_to_filename
+
+    all_symbols = list(config.SYMBOLS)
+    if "BTC/USDT" not in all_symbols:
+        all_symbols.append("BTC/USDT")
+
+    returns = {}
+    for symbol in all_symbols:
+        fname = symbol_to_filename(symbol)
+        pq_path = f"{PREPARED_DIR}/{fname}.parquet"
+        if os.path.exists(pq_path):
+            ds = pd.read_parquet(pq_path, columns=["timestamp", "r1"])
+            returns[symbol] = ds.set_index("timestamp")["r1"]
+
+    if len(returns) < 2:
+        print("  ⚠️ Not enough symbols for correlation matrix")
+        return
+
+    ret_df = pd.DataFrame(returns)
+    window = config.CORR_LOOKBACK_BARS
+    step = 24 * config.BAR_MULT  # 1 day of bars
+    records = []
+    for i in range(window, len(ret_df), step):
+        corr_mat = ret_df.iloc[i-window:i].corr()
+        ts = ret_df.index[i]
+        for s1 in corr_mat.columns:
+            for s2 in corr_mat.columns:
+                if s1 < s2:
+                    records.append({
+                        "timestamp": ts,
+                        "symbol_a": s1,
+                        "symbol_b": s2,
+                        "correlation": corr_mat.loc[s1, s2],
+                    })
+
+    if records:
+        corr_df = pd.DataFrame(records)
+        corr_df.to_parquet(f"{PREPARED_DIR}/correlation_matrix.parquet")
+        print(f"  ✅ Correlation matrix: {len(corr_df)} rows, {len(all_symbols)} symbols")
+    else:
+        print("  ⚠️ No correlation data computed (insufficient history)")
 
 
 def validate_prepared_data():
@@ -207,6 +255,9 @@ async def main():
         )
         macro_df = await fetch_macro(exec_)
         fear_greed_df, defi_tvl_df, blockchain_df = await fetch_alt_data(exec_)
+        btc_dvol_df = await _safe_fetch(
+            exec_.fetch_dvol(currency="BTC", limit=38000), "BTC DVOL", timeout=120
+        )
 
         sem = asyncio.Semaphore(3)
 
@@ -242,15 +293,20 @@ async def main():
         if symbol_data[symbol]["ohlcv"].empty:
             print(f"  ⚠️ {symbol}: empty OHLCV, skipping")
             continue
-        prepare_symbol(symbol, symbol_data[symbol], btc_df, macro_df)
+        prepare_symbol(symbol, symbol_data[symbol], btc_df, macro_df,
+                       btc_dvol_df=btc_dvol_df)
 
     # Always prepare BTC for regime classification even if not traded
     if "BTC/USDT" not in config.SYMBOLS:
         if "BTC/USDT" in symbol_data and not symbol_data["BTC/USDT"]["ohlcv"].empty:
             print("  Preparing BTC/USDT (regime reference, not traded)...", flush=True)
-            prepare_symbol("BTC/USDT", symbol_data["BTC/USDT"], btc_df, macro_df)
+            prepare_symbol("BTC/USDT", symbol_data["BTC/USDT"], btc_df, macro_df,
+                           btc_dvol_df=btc_dvol_df)
         else:
             print("  ⚠️ BTC/USDT: could not prepare regime reference data", flush=True)
+
+    # Compute pairwise correlation matrix for dynamic correlation guard
+    compute_correlation_matrix()
 
     print("\n✅ All preparation complete.", flush=True)
     return 0

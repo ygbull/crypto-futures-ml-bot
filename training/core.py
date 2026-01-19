@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 from joblib import dump, load
-from xgboost import XGBClassifier
 from sklearn.metrics import roc_auc_score
 from concurrent.futures import ProcessPoolExecutor
 import multiprocessing as mp
@@ -56,6 +55,8 @@ def _training_config_hash():
         "early_stopping": config.EARLY_STOPPING_ROUNDS,
         "ensemble_types": config.ENSEMBLE_TYPES,
     }
+    if config.MAX_TRAIN_BARS is not None:
+        cfg["max_train_bars"] = config.MAX_TRAIN_BARS
     return hashlib.md5(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
 
 
@@ -96,9 +97,12 @@ def _check_incremental_compat(model_path, current_feature_cols, current_config_h
     return models_list
 
 
+PROTECTED_FEATURES = {"trade_dir"}
+
+
 def select_features(X, y, feature_cols):
     """
-    Select features using correlation pruning + importance.
+    Select features using correlation pruning + multi-model importance.
     ONLY uses data before the first rolling test point to avoid timing bias.
     """
     first_test = config.MIN_TRAIN_BARS + config.VAL_BARS
@@ -120,34 +124,58 @@ def select_features(X, y, feature_cols):
     for i, j in zip(upper_i, upper_j):
         drop_cols.add(feature_cols[j] if variances[i] >= variances[j] else feature_cols[i])
 
-    pruned = [c for c in feature_cols if c not in drop_cols]
+    pruned = [c for c in feature_cols if c not in drop_cols or c in PROTECTED_FEATURES]
 
-    # 2. Quick importance model on pre-test data only
-    quick_model = XGBClassifier(
-        n_estimators=100, max_depth=3, learning_rate=0.05,
-        subsample=0.5, colsample_bytree=0.5, min_child_weight=50,
-        objective="binary:logistic", eval_metric="logloss",
-        tree_method="hist", random_state=42, early_stopping_rounds=20,
-    )
-    quick_model.fit(
-        X_sel[pruned].iloc[:sel_train_end], y_sel.iloc[:sel_train_end],
-        eval_set=[(X_sel[pruned].iloc[sel_val_start:sel_val_end], y_sel.iloc[sel_val_start:sel_val_end])],
-        verbose=False,
-    )
+    # 2. Quick importance models for all available model types
+    model_types = get_available_model_types()
+    all_importances = {}
 
-    importances = quick_model.feature_importances_
-    threshold = np.percentile(importances[importances > 0], 25) if (importances > 0).sum() > 0 else 0
-    selected = [c for c, imp in zip(pruned, importances) if imp > threshold]
+    for mtype in model_types:
+        try:
+            model, _ = ensemble_train(
+                mtype,
+                X_sel[pruned].iloc[:sel_train_end],
+                y_sel.iloc[:sel_train_end],
+                X_sel[pruned].iloc[sel_val_start:sel_val_end],
+                y_sel.iloc[sel_val_start:sel_val_end],
+            )
+            if model is not None and hasattr(model, 'feature_importances_'):
+                all_importances[mtype] = model.feature_importances_
+        except Exception:
+            pass
+
+    if not all_importances:
+        print(f"  Feature selection: all quick models failed, using pruned set ({len(pruned)} features)")
+        return pruned[:config.MAX_FEATURES_PER_MODEL]
+
+    # Aggregate: average rank across model types
+    n_feat = len(pruned)
+    rank_sum = np.zeros(n_feat)
+    for imp in all_importances.values():
+        rank_sum += np.argsort(np.argsort(imp)) + 1
+    avg_rank = rank_sum / len(all_importances)
+
+    threshold = np.percentile(avg_rank[avg_rank > 0], 25) if (avg_rank > 0).sum() > 0 else 0
+    selected = [c for c, r in zip(pruned, avg_rank) if r > threshold]
+    # Ensure protected features survive (preserve pruned order)
+    for pf in pruned:
+        if pf in PROTECTED_FEATURES and pf not in selected:
+            selected.append(pf)
 
     if len(selected) < 10:
-        selected = pruned  # fallback
+        selected = pruned
 
-    # Enforce hard cap on feature count
     if len(selected) > config.MAX_FEATURES_PER_MODEL:
-        imp_sorted = sorted(zip(pruned, importances), key=lambda x: x[1], reverse=True)
-        selected = [c for c, _ in imp_sorted[:config.MAX_FEATURES_PER_MODEL]]
+        rank_sorted = sorted(zip(pruned, avg_rank), key=lambda x: x[1], reverse=True)
+        selected = [c for c, _ in rank_sorted[:config.MAX_FEATURES_PER_MODEL]]
+        # Always keep protected features (append preserves order stability)
+        for pf in pruned:
+            if pf in PROTECTED_FEATURES and pf not in selected:
+                selected.append(pf)
 
-    print(f"  Feature selection: {len(feature_cols)} -> {len(pruned)} (corr prune) -> {len(selected)} (importance, max {config.MAX_FEATURES_PER_MODEL}) [using pre-test data only]")
+    print(f"  Feature selection: {len(feature_cols)} -> {len(pruned)} (corr prune) -> "
+          f"{len(selected)} (multi-model importance from {list(all_importances.keys())}, "
+          f"max {config.MAX_FEATURES_PER_MODEL}) [using pre-test data only]")
     return selected
 
 
@@ -164,6 +192,16 @@ def _run_feature_selection(ds, raw_feature_cols):
     y_all = ds["y"].astype(int)
     selected = select_features(X_all, y_all, raw_feature_cols)
     return [c for c in selected if c not in ALT_DATA_FEATURES]
+
+
+def _safe_fit_calibrator(probs, y_true):
+    """fit_calibrator with NaN filtering. Compute mask FIRST, apply to both arrays."""
+    nan_mask = np.isnan(probs)
+    if nan_mask.any():
+        probs_clean = probs[~nan_mask]
+        y_clean = y_true[~nan_mask]
+        return fit_calibrator(probs_clean, y_clean) if len(probs_clean) >= 20 else None
+    return fit_calibrator(probs, y_true)
 
 
 def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
@@ -228,7 +266,11 @@ def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
         val_start = cutoff - val_bars
         train_end = val_start
 
-        idx_train = idx_all[:train_end]
+        if config.MAX_TRAIN_BARS is not None:
+            window_start = max(0, train_end - config.MAX_TRAIN_BARS)
+        else:
+            window_start = 0
+        idx_train = idx_all[window_start:train_end]
         idx_train_p = purge_and_embargo(idx_train, val_start=train_end, H=config.H)
 
         if len(idx_train_p) < 1000:
@@ -301,8 +343,11 @@ def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
         for mtype, model in models_dict.items():
             try:
                 probs = model.predict_proba(X_val_full)[:, 1]
-                val_cdfs[mtype] = np.sort(probs)
-                model_val_probs[mtype] = probs
+                clean = probs[~np.isnan(probs)]
+                if len(clean) > 0:
+                    val_cdfs[mtype] = np.sort(clean)
+                    model_val_probs[mtype] = probs
+                # else: skip — no CDF means raw-probs fallback in rank_average_cdf
             except Exception:
                 pass
 
@@ -313,8 +358,11 @@ def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
             )
         else:
             ensemble_probs_val = predict_ensemble(models_dict, X_val_full, val_cdfs=val_cdfs)
+        # Filter NaN before AUC (rank_average_cdf can emit per-element NaN after F6 fix)
+        _auc_mask = ~np.isnan(ensemble_probs_val)
         try:
-            auc = float(roc_auc_score(y_val_full, ensemble_probs_val))
+            auc = float(roc_auc_score(y_val_full[_auc_mask], ensemble_probs_val[_auc_mask])) \
+                if _auc_mask.sum() >= 20 else 0.5
         except ValueError:
             auc = 0.5
 
@@ -337,7 +385,7 @@ def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
                 )
             else:
                 cal_probs = predict_ensemble(models_dict, X_val_cal, val_cdfs=val_cdfs)
-            calibrator = fit_calibrator(cal_probs, y_val_cal)
+            calibrator = _safe_fit_calibrator(cal_probs, y_val_cal)
 
             # Per-subset calibrators reuse cached cal probs (no re-prediction)
             for mtype in models_dict:
@@ -347,7 +395,7 @@ def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
                 sub_probs = rank_average_cdf(
                     [model_cal_probs[mtype]], subset_cdfs, [mtype]
                 )
-                sub_cal = fit_calibrator(sub_probs, y_val_cal)
+                sub_cal = _safe_fit_calibrator(sub_probs, y_val_cal)
                 if sub_cal is not None:
                     subset_calibrators[mtype] = sub_cal
 

@@ -138,3 +138,33 @@ class TestPortfolioMtmDdScale:
         # The test verifies the function runs correctly with MTM peak tracking.
         # Detailed peak assertions depend on bet_amt which varies with sizing.
         assert result["n_trades"] >= 1
+
+
+def test_portfolio_vol_target_uses_mtm_daily_returns():
+    """Bug 3: Daily portfolio returns should reflect MTM equity, not realized-only."""
+    from backtesting.portfolio import run_portfolio_backtest
+
+    t0 = "2025-06-01T09:00"
+    t1 = "2025-06-01T18:00"  # same day, mid-day bar
+    t2 = "2025-06-03T09:00"  # exits 2 days later
+
+    # Position with large unrealized loss at EOD day 1
+    cand = _make_candidate(
+        "SOL/USDT", t0, t2, 1, net_r=0.01, mae=-0.15,
+        bar_mtm={
+            np.datetime64(t0): 0.0,
+            np.datetime64(t1): -0.15,  # 15% unrealized loss at EOD day 1
+        },
+        bars_held=96,
+    )
+
+    result = run_portfolio_backtest(
+        [cand], initial_equity=1000.0, sizing="fractional"
+    )
+    daily_rets = result.get("_daily_portfolio_returns", [])
+
+    # Day 1 should have a negative return (reflecting unrealized loss), not 0.0
+    assert len(daily_rets) >= 1, f"Expected at least 1 daily return, got {len(daily_rets)}"
+    assert daily_rets[0] < 0, (
+        f"Day 1 return should be negative (MTM loss), got {daily_rets[0]:.6f}"
+    )

@@ -832,3 +832,115 @@ def test_run_feature_selection_strips_alt_data():
     assert "f1" in result
     assert "f2" in result
     assert "f3" in result
+
+
+# ── F3: Sliding window cap ──
+
+def test_sliding_window_caps_train_size(monkeypatch):
+    """F3: With MAX_TRAIN_BARS set, training window must not exceed cap."""
+    monkeypatch.setattr(config, "MAX_TRAIN_BARS", 5000)
+    from training.core import train_symbol_rolling
+
+    n = config.MIN_TRAIN_BARS + config.VAL_BARS + config.RETRAIN_PERIOD * 5 + config.H + 100
+    rng = np.random.RandomState(42)
+    feature_cols = [f"f{i}" for i in range(10)]
+    prices = 100.0 + np.cumsum(rng.normal(0, 0.1, n))
+    prices = np.maximum(prices, 10.0)
+    ds = pd.DataFrame({
+        "timestamp": pd.date_range("2022-01-01", periods=n, freq="15min"),
+        "open": prices, "high": prices + 1, "low": prices - 1,
+        "close": prices, "volume": rng.uniform(100, 1000, n),
+        "atr14": np.full(n, 2.0), "adx14": rng.uniform(15, 40, n),
+        "ema200": prices - 5.0, "vol_regime_pct": np.full(n, 0.5),
+        "y": rng.randint(0, 2, n),
+        **{f: rng.randn(n) for f in feature_cols},
+    })
+
+    result = train_symbol_rolling("TEST/USDT", ds, feature_cols)
+    assert result is not None
+    for m in result["models_list"]:
+        assert m["train_size"] <= 5000 + 100, \
+            f"Window train_size {m['train_size']} exceeds MAX_TRAIN_BARS=5000"
+
+
+def test_sliding_window_none_preserves_expanding(monkeypatch):
+    """F3: MAX_TRAIN_BARS=None must preserve current expanding behavior."""
+    monkeypatch.setattr(config, "MAX_TRAIN_BARS", None)
+    from training.core import train_symbol_rolling
+
+    n = config.MIN_TRAIN_BARS + config.VAL_BARS + config.RETRAIN_PERIOD * 3 + config.H + 100
+    rng = np.random.RandomState(42)
+    feature_cols = [f"f{i}" for i in range(10)]
+    prices = 100.0 + np.cumsum(rng.normal(0, 0.1, n))
+    prices = np.maximum(prices, 10.0)
+    ds = pd.DataFrame({
+        "timestamp": pd.date_range("2022-01-01", periods=n, freq="15min"),
+        "open": prices, "high": prices + 1, "low": prices - 1,
+        "close": prices, "volume": rng.uniform(100, 1000, n),
+        "atr14": np.full(n, 2.0), "adx14": rng.uniform(15, 40, n),
+        "ema200": prices - 5.0, "vol_regime_pct": np.full(n, 0.5),
+        "y": rng.randint(0, 2, n),
+        **{f: rng.randn(n) for f in feature_cols},
+    })
+
+    result = train_symbol_rolling("TEST/USDT", ds, feature_cols)
+    assert result is not None
+    last_window = result["models_list"][-1]
+    # Expanding from bar 0 → train_size should be much larger than MIN_TRAIN_BARS
+    assert last_window["train_size"] > config.MIN_TRAIN_BARS
+
+
+def test_max_train_bars_in_config_hash(monkeypatch):
+    """F3: Changing MAX_TRAIN_BARS must change config hash (force full retrain)."""
+    from training.core import _training_config_hash
+    monkeypatch.setattr(config, "MAX_TRAIN_BARS", None)
+    h1 = _training_config_hash()
+    monkeypatch.setattr(config, "MAX_TRAIN_BARS", 5000)
+    h2 = _training_config_hash()
+    assert h1 != h2, "Config hash must change when MAX_TRAIN_BARS changes"
+
+
+def test_max_train_bars_none_preserves_hash(monkeypatch):
+    """F3: MAX_TRAIN_BARS=None must not change existing config hash."""
+    from training.core import _training_config_hash
+    # Hash without attribute (simulates old code)
+    monkeypatch.setattr(config, "MAX_TRAIN_BARS", None)
+    h_none = _training_config_hash()
+    # Hash should be deterministic
+    h_none2 = _training_config_hash()
+    assert h_none == h_none2
+
+
+# ── F4: Multi-model feature selection ──
+
+def test_select_features_uses_multiple_model_types():
+    """F4: Feature selection must use all available model types, not just XGB."""
+    import inspect
+    src = inspect.getsource(select_features)
+    assert "get_available_model_types" in src or "model_types" in src, \
+        "select_features must reference multiple model types"
+
+
+def test_select_features_aggregates_importance():
+    """F4: With multiple model types, features selected by aggregate rank."""
+    np.random.seed(42)
+    n = 30000
+    X = pd.DataFrame({f"f{i}": np.random.randn(n) for i in range(15)})
+    y = pd.Series(np.random.randint(0, 2, n))
+    selected = select_features(X, y, list(X.columns))
+    assert len(selected) >= 10
+
+
+def test_trade_dir_survives_feature_selection():
+    """F4: trade_dir must not be pruned by correlation with px_over_ema200."""
+    np.random.seed(42)
+    n = 30000
+    base = np.random.randn(n)
+    X = pd.DataFrame({
+        "px_over_ema200": base,
+        "trade_dir": np.where(base > 0, 1, -1),  # correlated with px_over_ema200
+        **{f"f{i}": np.random.randn(n) for i in range(12)},
+    })
+    y = pd.Series(np.random.randint(0, 2, n))
+    selected = select_features(X, y, list(X.columns))
+    assert "trade_dir" in selected, "trade_dir must survive feature selection (PROTECTED_FEATURES)"

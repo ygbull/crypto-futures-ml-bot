@@ -93,6 +93,7 @@ async def run_optimization(n_trials=60):
     try:
         df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
         btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
+        btc_dvol_df = await exec_.fetch_dvol(currency="BTC", limit=38000)
         funding = await exec_.fetch_funding_rates(symbol, limit=5000)
         oi = await exec_.fetch_open_interest(symbol, timeframe="1h", limit=5000)
         cross = await exec_.fetch_cross_exchange_ohlcv(
@@ -107,6 +108,7 @@ async def run_optimization(n_trials=60):
 
     df_feat, feature_cols = add_features(
         df, btc_df=btc_df, funding_df=funding, oi_df=oi, cross_dfs=cross, htf_dfs=htf_dfs,
+        btc_dvol_df=btc_dvol_df,
     )
 
     ds = add_trend_aligned_labels(

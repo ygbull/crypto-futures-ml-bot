@@ -221,35 +221,29 @@ def test_rank_average_cdf_missing_cdf_uses_raw_probs():
 
 # ── Bug 10: Batch predict_ensemble NaN Propagation ──
 
-def test_predict_ensemble_handles_nan_model_output():
-    """Batch predict_ensemble should skip models that produce NaN predictions."""
-    class NaNModel:
-        def predict_proba(self, X):
-            n = X.shape[0]
-            probs = np.array([0.3, float("nan"), 0.6])[:n]
-            return np.column_stack([1 - probs, probs])
-
-    class GoodModel:
-        def predict_proba(self, X):
-            n = X.shape[0]
-            probs = np.full(n, 0.7)
-            return np.column_stack([1 - probs, probs])
-
-    models = {"bad": NaNModel(), "good": GoodModel()}
-    X = np.zeros((3, 2))
-    val_cdfs = {
-        "bad": np.sort(np.random.RandomState(42).uniform(0.2, 0.8, 100)),
-        "good": np.sort(np.random.RandomState(43).uniform(0.2, 0.8, 100)),
-    }
+def test_predict_ensemble_partial_nan_per_row_handling():
+    """Batch predict_ensemble should handle per-row NaN without dropping entire model."""
+    models = {"bad": _FeatureNaNModel(), "good": _ConstModel(0.7)}
+    X = np.array([[0.3, 0], [1.0, 0], [0.6, 0]])
+    val_X = np.random.RandomState(42).uniform(0.2, 0.8, (100, 2))
+    val_cdfs = {}
+    for mtype, model in models.items():
+        val_cdfs[mtype] = np.sort(model.predict_proba(val_X)[:, 1])
 
     result = predict_ensemble(models, X, val_cdfs=val_cdfs)
 
-    # No NaN in output
+    # No NaN in output (ConstModel covers all rows)
     assert not np.any(np.isnan(result)), f"Output contains NaN: {result}"
     # Shape correct
     assert result.shape == (3,)
     # Values in valid range
     assert np.all((result >= 0) & (result <= 1))
+
+    # Per-row batch must match single-row prediction
+    for i in range(3):
+        single = predict_ensemble_single(models, X[i:i+1], val_cdfs=val_cdfs)
+        assert abs(result[i] - single) < 1e-6, \
+            f"Row {i}: batch={result[i]:.6f} vs single={single:.6f}"
 
 
 # ── A1: Model failure must return NaN, not 0.5 ──
@@ -272,3 +266,115 @@ def test_predict_ensemble_single_all_nan_returns_nan():
     models = {"xgb": NaNModel(), "lgbm": NaNModel()}
     p = predict_ensemble_single(models, np.zeros((1, 3)))
     assert np.isnan(p), f"Expected NaN, got {p}"
+
+
+# ── F6: Batch predict_ensemble must return NaN on all-fail (parity with single-row) ──
+
+def test_predict_ensemble_batch_all_fail_returns_nan():
+    """F6: Batch predict_ensemble must return NaN (not 0.5) when all models fail."""
+    class FailModel:
+        def predict_proba(self, X):
+            raise RuntimeError("model crashed")
+    models = {"xgb": FailModel(), "lgbm": FailModel()}
+    result = predict_ensemble(models, np.zeros((5, 3)))
+    assert np.all(np.isnan(result)), f"Expected all NaN, got {result}"
+
+
+def test_predict_ensemble_batch_all_nan_returns_nan():
+    """F6: Batch predict_ensemble must return NaN when all models produce NaN."""
+    class NaNModel:
+        def predict_proba(self, X):
+            n = X.shape[0]
+            probs = np.full(n, float("nan"))
+            return np.column_stack([1 - probs, probs])
+    models = {"xgb": NaNModel(), "lgbm": NaNModel()}
+    result = predict_ensemble(models, np.zeros((4, 2)))
+    assert np.all(np.isnan(result)), f"Expected all NaN, got {result}"
+
+
+def test_backtest_vectorized_filter_rejects_nan():
+    """F6: NaN predictions must be blocked by the vectorized signal filter (IEEE 754)."""
+    prob = np.array([0.6, np.nan, 0.7, np.nan, 0.65])
+    br = np.full(5, 0.45)
+    valid = prob >= br + 0.05  # NaN >= anything → False
+    assert not valid[1] and not valid[3], "NaN must be rejected by >= comparison"
+    assert valid[0] and valid[2] and valid[4], "Valid probs should pass"
+
+
+def test_apply_calibrator_passes_nan_through():
+    """F6: apply_calibrator must return NaN for NaN input, not crash IsotonicRegression."""
+    np.random.seed(42)
+    probs = np.sort(np.random.uniform(0.3, 0.7, 50))
+    cal = fit_calibrator(probs, (probs > 0.5).astype(int))
+    assert cal is not None
+    nan_input = np.array([0.3, np.nan, 0.6, np.nan])
+    result = apply_calibrator(cal, nan_input)
+    assert np.isnan(result[1]) and np.isnan(result[3]), "NaN inputs must pass through"
+    assert not np.isnan(result[0]) and not np.isnan(result[2]), "Valid inputs must be calibrated"
+
+
+def test_rank_average_cdf_nan_propagation():
+    """F6: rank_average_cdf must propagate NaN, not silently treat as max-rank."""
+    probs_with_nan = np.array([0.3, np.nan, 0.7])
+    val_cdfs = {"xgb": np.sort(np.random.RandomState(42).uniform(0.2, 0.8, 100))}
+    result = rank_average_cdf([probs_with_nan], val_cdfs, ["xgb"])
+    assert np.isnan(result[1]), f"NaN input should produce NaN output, got {result[1]}"
+    assert not np.isnan(result[0]) and not np.isnan(result[2])
+
+
+# ── Bug 1: Per-row NaN handling parity tests ──
+
+# Feature-dependent mock: NaN depends on X[:,0] value, not batch position.
+# This ensures single-row calls produce the same NaN pattern as batch calls.
+
+class _FeatureNaNModel:
+    """Returns NaN when X[:,0] == 1.0, otherwise uses X[:,0] as probability."""
+    def predict_proba(self, X):
+        probs = np.where(X[:, 0] == 1.0, float("nan"), X[:, 0])
+        return np.column_stack([1 - probs, probs])
+
+
+class _ConstModel:
+    """Always returns constant probability."""
+    def __init__(self, p=0.7):
+        self._p = p
+    def predict_proba(self, X):
+        probs = np.full(X.shape[0], self._p)
+        return np.column_stack([1 - probs, probs])
+
+
+def test_predict_ensemble_partial_nan_keeps_good_rows():
+    """Bug 1: Partial NaN model should not be dropped entirely (fallback path)."""
+    models = {"bad": _FeatureNaNModel(), "good": _ConstModel(0.7)}
+    # Row 0: bad=0.3, good=0.7; Row 1: bad=NaN, good=0.7; Row 2: bad=0.6, good=0.7
+    X = np.array([[0.3, 0], [1.0, 0], [0.6, 0]])
+
+    # No val_cdfs → fallback path (NaN-safe mean)
+    result = predict_ensemble(models, X)
+
+    assert result.shape == (3,)
+    assert not np.any(np.isnan(result)), f"Output contains NaN: {result}"
+    # Batch must match per-row single predictions
+    for i in range(3):
+        single = predict_ensemble_single(models, X[i:i+1])
+        assert abs(result[i] - single) < 1e-6, \
+            f"Row {i}: batch={result[i]:.6f} vs single={single:.6f}"
+
+
+def test_predict_ensemble_partial_nan_with_val_cdfs():
+    """Bug 1: Partial NaN with val_cdfs, batch must match single-row for each row."""
+    models = {"bad": _FeatureNaNModel(), "good": _ConstModel(0.7)}
+    X = np.array([[0.3, 0], [1.0, 0], [0.6, 0]])
+    val_X = np.random.RandomState(42).uniform(0.2, 0.8, (100, 2))
+    val_cdfs = {}
+    for mtype, model in models.items():
+        val_cdfs[mtype] = np.sort(model.predict_proba(val_X)[:, 1])
+
+    result = predict_ensemble(models, X, val_cdfs=val_cdfs)
+
+    assert result.shape == (3,)
+    assert not np.any(np.isnan(result))
+    for i in range(3):
+        single = predict_ensemble_single(models, X[i:i+1], val_cdfs=val_cdfs)
+        assert abs(result[i] - single) < 1e-6, \
+            f"Row {i}: batch={result[i]:.6f} vs single={single:.6f}"

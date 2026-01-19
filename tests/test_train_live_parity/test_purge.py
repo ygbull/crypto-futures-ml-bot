@@ -56,7 +56,7 @@ def test_max_features_enforced():
 
 def test_feature_selection_purge_gap():
     """H6: Feature selection must have gap > H+1 between train and eval to prevent TIME exit parity."""
-    from unittest.mock import patch
+    from unittest.mock import patch, MagicMock
 
     np.random.seed(42)
     n = 35000
@@ -66,23 +66,17 @@ def test_feature_selection_purge_gap():
 
     captured = {"train_max": [], "eval_min": []}
 
-    class CapturingModel:
-        """Wraps XGBClassifier to capture train/eval boundaries."""
-        def __init__(self, **kwargs):
-            from xgboost import XGBClassifier
-            self._model = XGBClassifier(**kwargs)
+    _real_train = None
 
-        def fit(self, X_train, y_train, eval_set=None, **kwargs):
-            captured["train_max"].append(X_train.index.max())
-            if eval_set:
-                for X_eval, _ in eval_set:
-                    captured["eval_min"].append(X_eval.index.min())
-            return self._model.fit(X_train, y_train, eval_set=eval_set, **kwargs)
+    def capturing_train(mtype, X_train, y_train, X_val, y_val):
+        """Wrap ensemble_train to capture train/eval boundaries."""
+        captured["train_max"].append(X_train.index.max() if hasattr(X_train, 'index') else len(X_train) - 1)
+        captured["eval_min"].append(X_val.index.min() if hasattr(X_val, 'index') else 0)
+        return _real_train(mtype, X_train, y_train, X_val, y_val)
 
-        def __getattr__(self, name):
-            return getattr(self._model, name)
-
-    with patch("training.core.XGBClassifier", CapturingModel):
+    import training.core as tc
+    _real_train = tc.ensemble_train
+    with patch.object(tc, "ensemble_train", side_effect=capturing_train):
         select_features(X, y, feature_cols)
 
     assert captured["train_max"] and captured["eval_min"], "No train/eval data captured"
@@ -109,22 +103,16 @@ def test_feature_selection_safe_end_boundary():
 
     captured_max_eval_idx = []
 
-    class CapturingModel:
-        """Wraps XGBClassifier to capture max eval index."""
-        def __init__(self, **kwargs):
-            from xgboost import XGBClassifier
-            self._model = XGBClassifier(**kwargs)
+    _real_train = None
 
-        def fit(self, X_train, y_train, eval_set=None, **kwargs):
-            if eval_set:
-                for X_eval, _ in eval_set:
-                    captured_max_eval_idx.append(X_eval.index.max())
-            return self._model.fit(X_train, y_train, eval_set=eval_set, **kwargs)
+    def capturing_train(mtype, X_train, y_train, X_val, y_val):
+        """Wrap ensemble_train to capture max eval index."""
+        captured_max_eval_idx.append(X_val.index.max() if hasattr(X_val, 'index') else len(X_val) - 1)
+        return _real_train(mtype, X_train, y_train, X_val, y_val)
 
-        def __getattr__(self, name):
-            return getattr(self._model, name)
-
-    with patch("training.core.XGBClassifier", CapturingModel):
+    import training.core as tc
+    _real_train = tc.ensemble_train
+    with patch.object(tc, "ensemble_train", side_effect=capturing_train):
         select_features(X, y, feature_cols)
 
     first_test = config.MIN_TRAIN_BARS + config.VAL_BARS

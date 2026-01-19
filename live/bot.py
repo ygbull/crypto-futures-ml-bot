@@ -25,6 +25,50 @@ from log_setup import setup_logging
 logger = logging.getLogger("bot")
 ws_logger = logging.getLogger("bot.ws")
 
+# Module-level correlation cache (NOT in state — state is JSON-serialized)
+_corr_cache = {"matrix": None, "ts": 0.0}
+
+
+def _record_daily_return(state, mtm_eq):
+    """Record daily portfolio return using MTM equity at day boundary."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    last_date = state.get("last_equity_date")
+    if last_date is not None and today != last_date:
+        prev_eq = state.get("prev_day_equity", mtm_eq)
+        if prev_eq > 0:
+            day_ret = (mtm_eq - prev_eq) / prev_eq
+            daily_rets = state.setdefault("daily_returns", [])
+            daily_rets.append(day_ret)
+            if len(daily_rets) > config.VOL_LOOKBACK_DAYS:
+                state["daily_returns"] = daily_rets[-config.VOL_LOOKBACK_DAYS:]
+        state["prev_day_equity"] = mtm_eq
+    state["last_equity_date"] = today
+
+
+async def _fetch_btc_safe(exec_, btc_df_prev, btc_limit, timeframe):
+    """Fetch BTC OHLCV with fallback to previous cycle data.
+
+    Returns processed DataFrame, previous cycle's data, or None (first cycle failure).
+    """
+    from live.data_fetch import _drop_incomplete_bar, _live_safe_fetch
+    raw = await _live_safe_fetch(
+        exec_.fetch_ohlcv_full("BTC/USDT", timeframe, limit=btc_limit),
+        "BTC OHLCV",
+    )
+    # _live_safe_fetch returns empty DataFrame on failure (not None)
+    if raw is not None and not raw.empty:
+        return _drop_incomplete_bar(raw, timeframe)
+    if btc_df_prev is not None:
+        _last_ts = pd.Timestamp(btc_df_prev.iloc[-1]["timestamp"])
+        _age_min = (datetime.now(timezone.utc) - _last_ts.to_pydatetime().replace(
+            tzinfo=timezone.utc)).total_seconds() / 60
+        if _age_min > 120:  # 2 hours
+            logger.warning("BTC fallback data too stale (%.0f min), skipping cycle", _age_min)
+            return None
+        logger.warning("BTC OHLCV fetch failed, reusing previous cycle data")
+        return btc_df_prev
+    return None  # first cycle, no fallback available
+
 
 async def _watch_one_symbol(symbol, exec_, state, _exit_lock):
     """Watch a single symbol's ticker for exit conditions (runs as independent task)."""
@@ -45,6 +89,24 @@ async def _watch_one_symbol(symbol, exec_, state, _exit_lock):
             }
     except Exception:
         pass  # fall through with defaults; first WS tick will reset
+    # Clamp bar_tracker to entry price if position entered during this bar,
+    # avoiding false SL/TP triggers from pre-entry wicks in the OHLCV seed.
+    # Tradeoff: hides legitimate post-entry-pre-restart moves until next WS tick.
+    _pos = state.get("positions", {}).get(symbol)
+    if _pos and bar_tracker["bar_start"] > 0:
+        _entry_ts = _pos.get("entry_time")
+        if _entry_ts:
+            try:
+                _edt = datetime.fromisoformat(_entry_ts)
+                if _edt.tzinfo is None:
+                    _edt = _edt.replace(tzinfo=timezone.utc)
+                _entry_bar = int(_edt.timestamp()) // (config.BAR_MINUTES * 60) * (config.BAR_MINUTES * 60)
+                if _entry_bar == bar_tracker["bar_start"]:
+                    _ep = _pos["entry_price"]
+                    bar_tracker["high"] = _ep
+                    bar_tracker["low"] = _ep
+            except (ValueError, TypeError):
+                pass  # malformed entry_time — keep seeded values
     while not shutdown_event.is_set():
         positions = state.get("positions", {})
         if symbol not in positions:
@@ -260,6 +322,15 @@ async def main():
     update_drawdown((1 - mtm_eq / _peak) * 100 if _peak > 0 else 0)
     start_metrics_server()
 
+    # One-time migration: clear stale realized-only vol targeting state
+    if not state.get("_vol_mtm_migrated"):
+        state.pop("daily_returns", None)
+        state["prev_day_equity"] = compute_mtm_equity(state)
+        state.pop("last_equity_date", None)
+        state["_vol_mtm_migrated"] = True
+        save_state(state)
+        logger.info("Migrated vol targeting state to MTM-based")
+
     # Shared lock to prevent WS and polling from exiting same position
     exit_lock = asyncio.Lock()
 
@@ -269,30 +340,54 @@ async def main():
 
     try:
         cycle = 0
+        btc_df = None
         while not shutdown_event.is_set():
             cycle += 1
             _t0 = time.monotonic()
 
             # Fetch BTC data (needed for altcoin features)
-            btc_df = await exec_.fetch_ohlcv_full(
-                "BTC/USDT", config.TIMEFRAME, limit=config.LIVE_OHLCV_LIMIT
-            )
-            # Drop incomplete (current) bar — BTC features must use closed bars (matches training)
-            from live.data_fetch import _drop_incomplete_bar
-            if btc_df is not None and not btc_df.empty:
-                btc_df = _drop_incomplete_bar(btc_df, config.TIMEFRAME)
+            # BTC needs extra bars for 30-day GK vol (VRP feature) — 30*24*M = 2880 + margin
+            _btc_limit = max(config.LIVE_OHLCV_LIMIT, 30 * 24 * config.BAR_MULT + 200)
+            btc_df = await _fetch_btc_safe(exec_, btc_df, _btc_limit, config.TIMEFRAME)
+            if btc_df is None:
+                logger.warning("BTC OHLCV unavailable, skipping cycle")
+                await asyncio.sleep(config.POLL_SECONDS)
+                continue
+            from live.data_fetch import _live_safe_fetch
             macro_df = await exec_.fetch_macro_data(lookback_days=365)
+            btc_dvol_df = await _live_safe_fetch(
+                exec_.fetch_dvol(currency="BTC", limit=500), "BTC DVOL"
+            )
 
             # Pre-compute BTC features once (avoid recomputing for each altcoin)
             btc_enriched = None
             if btc_df is not None and not btc_df.empty:
                 from features import _safe_logret, M
-                _btc = btc_df[["timestamp", "close", "volume"]].copy().sort_values("timestamp")
+                # Sort btc_df once — used for both existing features and new GK vol
+                _btc_sorted = btc_df.sort_values("timestamp")
+                _btc = _btc_sorted[["timestamp", "close", "volume"]].copy()
                 _btc = _btc.rename(columns={"close": "btc_close", "volume": "btc_volume"})
                 _btc["btc_r1"] = _safe_logret(_btc["btc_close"])
                 _btc["btc_r12"] = np.log(_btc["btc_close"] / _btc["btc_close"].shift(12 * M))
                 _btc["btc_vol_96"] = _btc["btc_r1"].rolling(96 * M).std(ddof=0)
+
+                # BTC 30-day GK realized vol for VRP (precomputed once per cycle)
+                _btc_log_hl = np.log(_btc_sorted["high"] / _btc_sorted["low"])
+                _btc_log_co = np.log(_btc_sorted["close"] / _btc_sorted["open"])
+                _btc_gk = 0.5 * _btc_log_hl**2 - (2.0 * np.log(2.0) - 1.0) * _btc_log_co**2
+                _btc_gk_vol_30d = _btc_gk.rolling(30 * 24 * M).mean().clip(lower=0).pipe(np.sqrt)
+                _btc["btc_rv_30d_annual"] = (_btc_gk_vol_30d * 100.0 * np.sqrt(365.25 * 24 * M)).values
+
                 btc_enriched = _btc
+
+            # Refresh correlation matrix periodically (~24 min)
+            if cycle % 24 == 0 or _corr_cache["matrix"] is None:
+                try:
+                    from live.process import _compute_live_corr_matrix
+                    _corr_cache["matrix"] = await _compute_live_corr_matrix(exec_, config.SYMBOLS)
+                    _corr_cache["ts"] = time.monotonic()
+                except Exception as e:
+                    logger.debug("Correlation matrix computation failed: %s", e)
 
             cycle_results = []
             for symbol in config.SYMBOLS:
@@ -300,7 +395,9 @@ async def main():
                     break
                 try:
                     result = await process_symbol(symbol, exec_, state, model_data, btc_df, macro_df,
-                                                  exit_lock=exit_lock, btc_enriched=btc_enriched)
+                                                  exit_lock=exit_lock, btc_enriched=btc_enriched,
+                                                  corr_matrix=_corr_cache.get("matrix"),
+                                                  btc_dvol_df=btc_dvol_df)
                     if result is None:
                         logger.warning("%s: process_symbol returned None (missing return dict)", symbol)
                         result = {"action": "bug_none_return", "reason": "missing_return", "symbol": symbol}
@@ -389,19 +486,8 @@ async def main():
                                        sym, info["auc"], info["n"])
                         await notify(f"Symbol {sym} AUC={info['auc']:.3f} below threshold")
 
-            # Track daily portfolio returns for vol targeting
-            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            last_date = state.get("last_equity_date")
-            if last_date is not None and today != last_date:
-                prev_eq = state.get("prev_day_equity", state["equity"])
-                if prev_eq > 0:
-                    day_ret = (state["equity"] - prev_eq) / prev_eq
-                    daily_rets = state.setdefault("daily_returns", [])
-                    daily_rets.append(day_ret)
-                    if len(daily_rets) > config.VOL_LOOKBACK_DAYS:
-                        state["daily_returns"] = daily_rets[-config.VOL_LOOKBACK_DAYS:]
-                state["prev_day_equity"] = state["equity"]
-            state["last_equity_date"] = today
+            # Track daily portfolio returns for vol targeting (using MTM equity)
+            _record_daily_return(state, mtm_eq)
 
             save_state(state)
 

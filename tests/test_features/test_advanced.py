@@ -34,6 +34,14 @@ def test_add_features_with_btc_context():
     btc_features = [c for c in feature_cols if "btc" in c or "rel_" in c or "corr_btc" in c or "beta_btc" in c]
     assert len(btc_features) >= 5
 
+    # With btc_dvol_df, btc_vrp should also appear
+    btc_dvol_df = pd.DataFrame({
+        "timestamp": pd.date_range("2023-01-01", periods=1250, freq="1h"),
+        "dvol": np.full(1250, 50.0),
+    })
+    result2, fc2 = add_features(df.copy(), btc_df=btc_df.copy(), btc_dvol_df=btc_dvol_df)
+    assert "btc_vrp" in fc2, "btc_vrp missing from feature_cols when btc_dvol_df provided"
+
 
 # ── Bug Audit 2026-03-26: Feature Warmup Parity ──
 

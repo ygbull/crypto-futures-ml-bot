@@ -152,6 +152,16 @@ def test_dvol_gk_ratio_not_clipped():
     median_ratio = ratio.median()
     assert 0.1 < median_ratio < 5.0, f"dvol_gk_ratio median={median_ratio:.2f}, expected 0.1-5.0 (not pinned at 10)"
 
+    # Backward compat: adding btc_dvol_df must not change dvol_gk_ratio
+    btc_dvol = pd.DataFrame({
+        "timestamp": pd.date_range("2023-01-01", periods=n, freq="15min"),
+        "dvol": np.full(n, 50.0),
+    })
+    result2, _ = add_features(df.copy(), dvol_df=dvol, btc_dvol_df=btc_dvol)
+    ratio2 = result2["dvol_gk_ratio"].iloc[warmup:]
+    assert abs(ratio2.median() - median_ratio) < 0.01, \
+        "dvol_gk_ratio changed when btc_dvol_df added"
+
 
 def test_funding_windows_scaled_by_bar_mult():
     """H11: Funding feature windows should be scaled by BAR_MULT."""
@@ -226,3 +236,23 @@ def test_features_contiguous_timestamps():
         assert n_gaps == 0, (
             f"Found {n_gaps} temporal gaps in feature output"
         )
+
+
+# ── F2: trade_dir feature ──
+
+def test_trade_dir_in_feature_cols():
+    """F2: trade_dir must be in feature_cols from add_features()."""
+    d, feature_cols = add_features(_make_ohlcv(n=1000))
+    assert "trade_dir" in feature_cols
+    assert "trade_dir" in d.columns
+
+
+def test_trade_dir_matches_ema_direction():
+    """F2: trade_dir should be -1 when close < ema200, +1 otherwise."""
+    d, _ = add_features(_make_ohlcv(n=1000))
+    valid = d.dropna(subset=["ema200"])
+    assert len(valid) > 0, "Need rows with valid ema200"
+    for _, row in valid.head(50).iterrows():
+        expected = -1 if row["close"] < row["ema200"] else 1
+        assert row["trade_dir"] == expected, \
+            f"Mismatch at close={row['close']:.2f}, ema={row['ema200']:.2f}"

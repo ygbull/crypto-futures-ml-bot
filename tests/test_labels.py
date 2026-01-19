@@ -34,6 +34,8 @@ def _make_ohlcv(n=500, start_price=100.0, atr_val=2.0, trend="flat"):
     df["close"] = np.maximum(df["close"], 0.5)
     df["low"] = np.minimum(df["low"], df["close"])
     df["high"] = np.maximum(df["high"], df["close"])
+    # trade_dir: mirrors features/build.py direction logic (F2)
+    df["trade_dir"] = np.where(df["close"] < df["ema200"], -1, 1)
     return df
 
 
@@ -58,12 +60,14 @@ def test_labels_direction_uses_ema():
     df = _make_ohlcv(500, start_price=100.0)
     # Set EMA well below price -> expect long trades
     df["ema200"] = 50.0
+    df["trade_dir"] = 1  # close >> ema -> long
     result = add_trend_aligned_labels(df, 12, 0.0005, 0.0005, 0.05, 2.0, 3.0)
     # All directions should be 1 (long) since price >> EMA
     assert (result["trade_dir"] == 1).all()
 
     # Set EMA well above price -> expect short trades
     df["ema200"] = 200.0
+    df["trade_dir"] = -1  # close << ema -> short
     result = add_trend_aligned_labels(df, 12, 0.0005, 0.0005, 0.05, 2.0, 3.0)
     assert (result["trade_dir"] == -1).all()
 
@@ -73,6 +77,7 @@ def test_labels_direction_at_ema_equality():
     matching backtest.py, backtest_portfolio.py, and live_bot.py."""
     df = _make_ohlcv(500, start_price=100.0)
     df["ema200"] = df["close"]  # force exact equality
+    df["trade_dir"] = 1  # close >= ema -> long
     result = add_trend_aligned_labels(df, 12, 0.0005, 0.0005, 0.05, 2.0, 3.0)
     assert (result["trade_dir"] == 1).all(), \
         "close == ema boundary must assign LONG (1), consistent with backtest/live"
@@ -246,6 +251,10 @@ def test_labels_output_unchanged_after_trade_sim_integration():
     df["atr14"] = ta.atr(df["high"], df["low"], df["close"], length=14 * config.BAR_MULT)
     df["ema200"] = ta.ema(df["close"], length=200 * config.BAR_MULT)
     df["vol_regime_pct"] = 0.5
+    # trade_dir: mirrors features/build.py logic (F2)
+    ema_vals = df["ema200"].values
+    df["trade_dir"] = np.where(np.isnan(ema_vals), 1,
+                               np.where(df["close"].values < ema_vals, -1, 1))
 
     result = add_trend_aligned_labels(
         df, config.H, config.FEE_ENTRY, config.FEE_EXIT,
@@ -273,6 +282,7 @@ def test_labels_respects_enable_shorts_flag():
     """A4: With enable_shorts=False, all labels must be long (direction=1)."""
     df = _make_ohlcv(500, start_price=100.0)
     df["ema200"] = 200.0  # price << EMA -> would be short if enabled
+    df["trade_dir"] = 1  # enable_shorts=False -> always long
     df["vol_regime_pct"] = 0.5
     result = add_trend_aligned_labels(
         df, 12, 0.0005, 0.0005, 0.05, 2.0, 3.0,
@@ -285,6 +295,7 @@ def test_labels_respects_use_ema_filter_flag():
     """A4: With use_ema_filter=False, all labels must be long."""
     df = _make_ohlcv(500, start_price=100.0)
     df["ema200"] = 200.0
+    df["trade_dir"] = 1  # use_ema_filter=False -> always long
     df["vol_regime_pct"] = 0.5
     result = add_trend_aligned_labels(
         df, 12, 0.0005, 0.0005, 0.05, 2.0, 3.0,
@@ -297,7 +308,33 @@ def test_labels_backward_compatible_defaults():
     """A4: Defaults (None) must read from config and preserve current behavior."""
     df = _make_ohlcv(500, start_price=100.0)
     df["ema200"] = 200.0
+    df["trade_dir"] = -1  # close < ema200 -> short (config defaults)
     df["vol_regime_pct"] = 0.5
     result = add_trend_aligned_labels(df, 12, 0.0005, 0.0005, 0.05, 2.0, 3.0)
     # config.ENABLE_SHORTS=True, config.USE_EMA_FILTER=True -> shorts enabled
     assert (result["trade_dir"] == -1).all()
+
+
+def test_trade_dir_from_features_matches_label_direction():
+    """F2: trade_dir from features/build.py must match labels.py direction logic."""
+    import config
+    from features import add_features
+    n = 2000
+    prices = 100 + np.cumsum(np.random.RandomState(42).normal(0, 0.5, n))
+    prices = np.maximum(prices, 10)
+    df = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=n, freq="15min"),
+        "open": prices * 0.999, "high": prices * 1.01,
+        "low": prices * 0.99, "close": prices,
+        "volume": np.random.RandomState(42).uniform(100, 1000, n),
+    })
+    d, feature_cols = add_features(df)
+    assert "trade_dir" in feature_cols
+    # Verify direction matches EMA200 logic
+    valid = d.dropna(subset=["ema200"])
+    for _, row in valid.head(50).iterrows():
+        if config.ENABLE_SHORTS and config.USE_EMA_FILTER:
+            expected = -1 if row["close"] < row["ema200"] else 1
+        else:
+            expected = 1
+        assert row["trade_dir"] == expected

@@ -18,6 +18,7 @@ def add_context_features(
         fear_greed_df: Optional[pd.DataFrame] = None,
         defi_tvl_df: Optional[pd.DataFrame] = None,
         blockchain_df: Optional[Dict[str, pd.DataFrame]] = None,
+        btc_dvol_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, List[str]]:
     """Context features: HTF, interactions, advanced vol, macro, alt data, validation."""
 
@@ -122,6 +123,25 @@ def add_context_features(
     dvol_gk_ratio = (d["dvol"] / _gk_annual.replace(0, np.nan)).fillna(1.0).clip(0.1, 10.0)
     d = pd.concat([d, pd.DataFrame({"dvol_gk_ratio": dvol_gk_ratio}, index=d.index)], axis=1)
     feature_cols.append("dvol_gk_ratio")
+
+    # ──────────────────────────────────────────────────────
+    # BTC VARIANCE RISK PREMIUM (global context)
+    # ──────────────────────────────────────────────────────
+    if btc_dvol_df is not None and not btc_dvol_df.empty:
+        bv = btc_dvol_df[["timestamp", "dvol"]].copy().sort_values("timestamp")
+        d = pd.merge_asof(d, bv.rename(columns={"dvol": "btc_dvol_raw"}),
+                           on="timestamp", direction="backward").copy()
+        d["btc_dvol_raw"] = d["btc_dvol_raw"].ffill().fillna(50.0)
+
+        if "btc_rv_30d_annual" in d.columns:
+            d["btc_vrp"] = d["btc_dvol_raw"] - d["btc_rv_30d_annual"]
+        else:
+            d["btc_vrp"] = 0.0
+        d["btc_vrp"] = d["btc_vrp"].fillna(0.0)
+        d = d.drop(columns=["btc_dvol_raw"])
+    else:
+        d["btc_vrp"] = 0.0
+    feature_cols.append("btc_vrp")
 
     # ──────────────────────────────────────────────────────
     # MACRO REGIME (VIX, DXY, yield curve — daily, forward-filled)

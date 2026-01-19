@@ -488,3 +488,113 @@ async def test_cancelled_during_shutdown_returns():
     with patch("live.bot.shutdown_event", shutdown):
         # Should return cleanly, not raise
         await _watch_one_symbol(symbol, mock_exec, state, lock)
+
+
+# ── Bug 5: Pre-entry wick clamp tests ──
+
+
+@pytest.mark.asyncio
+async def test_ws_seed_ignores_pre_entry_wick():
+    """Bug 5: Position entered mid-bar should not use pre-entry OHLCV extremes."""
+    from live.bot import _watch_one_symbol
+
+    symbol = "BTC/USDT"
+    # Bar at 1711929600 (epoch seconds), entry in the same bar
+    ohlcv_ts_ms = 1711929600000
+    bar_start_s = int(ohlcv_ts_ms / 1000) // (config.BAR_MINUTES * 60) * (config.BAR_MINUTES * 60)
+
+    # OHLCV bar with low=85 which is below SL=90 (from a pre-entry wick)
+    seed_bars = [[ohlcv_ts_ms, 100.0, 110.0, 85.0, 102.0, 500.0]]
+
+    # Position entered in the same bar (entry_time within the bar period)
+    entry_epoch = bar_start_s + 120  # 2 min into the bar
+    entry_time_str = datetime.fromtimestamp(entry_epoch, tz=timezone.utc).isoformat()
+
+    pos = _make_pos(entry_price=100.0)
+    pos["entry_time"] = entry_time_str
+    pos["sl_price"] = 90.0  # SL at 90 — bar low 85 would trigger false SL
+    state = _make_state(symbol, pos)
+    lock = asyncio.Lock()
+
+    check_exit_calls = []
+
+    def _capture_check_exit(pos, current_high, current_low, current_close, bars_held,
+                            current_open=None, vol_regime_pct=0.5):
+        check_exit_calls.append({
+            "high": current_high, "low": current_low,
+        })
+        state["positions"].clear()
+        return (False, 0.0, "")
+
+    frozen_epoch = bar_start_s + 180  # 3 min into same bar
+    FrozenDT = _make_frozen_datetime(frozen_epoch)
+
+    mock_exec = MagicMock()
+    mock_exec.exchange.fetch_ohlcv = AsyncMock(return_value=seed_bars)
+    mock_exec.exchange.watch_ticker = AsyncMock(return_value={"last": 101.0})
+
+    with patch("live.bot.shutdown_event", asyncio.Event()), \
+         patch("live.bot.check_exit", side_effect=_capture_check_exit), \
+         patch("live.bot._compute_bars_held", return_value=1), \
+         patch("live.bot.datetime", FrozenDT):
+        await _watch_one_symbol(symbol, mock_exec, state, lock)
+
+    assert len(check_exit_calls) == 1
+    call = check_exit_calls[0]
+    # bar_tracker should have been clamped to entry_price (100),
+    # not OHLCV extremes (high=110, low=85)
+    # After WS tick at 101: high = max(100, 101) = 101, low = min(100, 101) = 100
+    assert call["high"] == 101.0, f"Expected 101.0 (entry+tick), got {call['high']}"
+    assert call["low"] == 100.0, f"Expected 100.0 (entry price), got {call['low']}"
+
+
+@pytest.mark.asyncio
+async def test_ws_seed_uses_ohlcv_for_old_positions():
+    """Bug 5: Position entered in a previous bar should use full OHLCV extremes."""
+    from live.bot import _watch_one_symbol
+
+    symbol = "BTC/USDT"
+    ohlcv_ts_ms = 1711929600000
+    bar_start_s = int(ohlcv_ts_ms / 1000) // (config.BAR_MINUTES * 60) * (config.BAR_MINUTES * 60)
+
+    # OHLCV bar with extreme low
+    seed_bars = [[ohlcv_ts_ms, 100.0, 110.0, 85.0, 102.0, 500.0]]
+
+    # Position entered in a PREVIOUS bar (well before current bar)
+    old_entry_epoch = bar_start_s - 3600  # 1 hour before current bar
+    entry_time_str = datetime.fromtimestamp(old_entry_epoch, tz=timezone.utc).isoformat()
+
+    pos = _make_pos(entry_price=100.0)
+    pos["entry_time"] = entry_time_str
+    state = _make_state(symbol, pos)
+    lock = asyncio.Lock()
+
+    check_exit_calls = []
+
+    def _capture_check_exit(pos, current_high, current_low, current_close, bars_held,
+                            current_open=None, vol_regime_pct=0.5):
+        check_exit_calls.append({
+            "high": current_high, "low": current_low,
+        })
+        state["positions"].clear()
+        return (False, 0.0, "")
+
+    frozen_epoch = bar_start_s + 60
+    FrozenDT = _make_frozen_datetime(frozen_epoch)
+
+    mock_exec = MagicMock()
+    mock_exec.exchange.fetch_ohlcv = AsyncMock(return_value=seed_bars)
+    mock_exec.exchange.watch_ticker = AsyncMock(return_value={"last": 103.0})
+
+    with patch("live.bot.shutdown_event", asyncio.Event()), \
+         patch("live.bot.check_exit", side_effect=_capture_check_exit), \
+         patch("live.bot._compute_bars_held", return_value=4), \
+         patch("live.bot.datetime", FrozenDT):
+        await _watch_one_symbol(symbol, mock_exec, state, lock)
+
+    assert len(check_exit_calls) == 1
+    call = check_exit_calls[0]
+    # Old position: OHLCV extremes should be used (not clamped)
+    # high = max(110, 103) = 110, low = min(85, 103) = 85
+    assert call["high"] == 110.0, f"Expected 110.0 (OHLCV high), got {call['high']}"
+    assert call["low"] == 85.0, f"Expected 85.0 (OHLCV low), got {call['low']}"

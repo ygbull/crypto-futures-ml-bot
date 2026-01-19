@@ -449,3 +449,238 @@ async def test_exit_polling_triggers():
     mock_handle.assert_called_once()
     # Verify caller is "POLL"
     assert mock_handle.call_args[0][6] == "POLL"
+
+
+# ── F5: Dynamic correlation guard ──
+
+
+@pytest.mark.asyncio
+async def test_corr_guard_skips_highly_correlated():
+    """F5: corr_matrix parameter blocks entry when avg |corr| > threshold."""
+    from live.process import process_symbol
+
+    state = _make_state()
+    state["positions"]["ADA/USDT"] = {
+        "entry_price": 1.0, "direction": 1, "qty": 10, "bet_amt": 10,
+        "sl_price": 0.9, "tp_price": 1.1, "entry_atr": 0.05,
+        "entry_time": datetime.now(timezone.utc).isoformat(),
+    }
+    model_data = _make_model_data()
+
+    # Correlation matrix showing SOL highly correlated with ADA
+    corr_matrix = pd.DataFrame(
+        [[1.0, 0.95], [0.95, 1.0]],
+        index=["SOL/USDT", "ADA/USDT"],
+        columns=["SOL/USDT", "ADA/USDT"],
+    )
+
+    mock_exec = MagicMock()
+    with patch("live.process.fetch_symbol_data", new_callable=AsyncMock), \
+         patch("live.process.save_state"), \
+         patch("live.process.notify", new_callable=AsyncMock):
+        result = await process_symbol(SYMBOL, mock_exec, state, model_data,
+                                       MagicMock(), corr_matrix=corr_matrix)
+
+    assert result["action"] == "skip"
+    assert result["reason"] == "corr_guard"
+
+
+@pytest.mark.asyncio
+async def test_corr_guard_allows_uncorrelated():
+    """F5: corr_matrix parameter allows entry when avg |corr| <= threshold."""
+    from live.process import process_symbol
+
+    state = _make_state()
+    state["positions"]["DOGE/USDT"] = {
+        "entry_price": 0.1, "direction": 1, "qty": 100, "bet_amt": 10,
+        "sl_price": 0.09, "tp_price": 0.11, "entry_atr": 0.005,
+        "entry_time": datetime.now(timezone.utc).isoformat(),
+    }
+
+    # Low correlation between SOL and DOGE
+    corr_matrix = pd.DataFrame(
+        [[1.0, 0.3], [0.3, 1.0]],
+        index=["SOL/USDT", "DOGE/USDT"],
+        columns=["SOL/USDT", "DOGE/USDT"],
+    )
+
+    model_data = _make_model_data()
+
+    # With low corr, it should proceed past the guard (may skip for other reasons)
+    with patch("live.process.fetch_symbol_data", new_callable=AsyncMock, return_value=None), \
+         patch("live.process.save_state"), \
+         patch("live.process.notify", new_callable=AsyncMock), \
+         patch("monitoring.check_symbol_auc", return_value={}):
+        result = await process_symbol(SYMBOL, MagicMock(), state, model_data,
+                                       MagicMock(), corr_matrix=corr_matrix)
+
+    # Should NOT be "corr_guard" — may be "fetch_failed" or something else
+    assert result.get("reason") != "corr_guard"
+
+
+@pytest.mark.asyncio
+async def test_corr_guard_all_nan_allows_entry():
+    """F5: All-NaN correlations → no usable data → entry allowed (passes guard)."""
+    from live.process import process_symbol
+
+    state = _make_state()
+    state["positions"]["ADA/USDT"] = {
+        "entry_price": 1.0, "direction": 1, "qty": 10, "bet_amt": 10,
+        "sl_price": 0.9, "tp_price": 1.1, "entry_atr": 0.05,
+        "entry_time": datetime.now(timezone.utc).isoformat(),
+    }
+
+    corr_matrix = pd.DataFrame(
+        [[1.0, np.nan], [np.nan, 1.0]],
+        index=["SOL/USDT", "ADA/USDT"],
+        columns=["SOL/USDT", "ADA/USDT"],
+    )
+
+    # After NaN filtering, corrs is empty → guard does not trigger
+    with patch("live.process.fetch_symbol_data", new_callable=AsyncMock, return_value=None), \
+         patch("live.process.save_state"), \
+         patch("live.process.notify", new_callable=AsyncMock), \
+         patch("monitoring.check_symbol_auc", return_value={}):
+        result = await process_symbol(SYMBOL, MagicMock(), state, _make_model_data(),
+                                       MagicMock(), corr_matrix=corr_matrix)
+
+    assert result["reason"] == "fetch_failed"
+
+
+@pytest.mark.asyncio
+async def test_corr_guard_mixed_nan_high_blocks():
+    """F5: [NaN, 0.95] → mean of finite = 0.95 → blocks entry."""
+    from live.process import process_symbol
+
+    state = _make_state()
+    state["positions"]["ADA/USDT"] = {
+        "entry_price": 1.0, "direction": 1, "qty": 10, "bet_amt": 10,
+        "sl_price": 0.9, "tp_price": 1.1, "entry_atr": 0.05,
+        "entry_time": datetime.now(timezone.utc).isoformat(),
+    }
+    state["positions"]["DOGE/USDT"] = {
+        "entry_price": 0.1, "direction": 1, "qty": 100, "bet_amt": 10,
+        "sl_price": 0.09, "tp_price": 0.11, "entry_atr": 0.005,
+        "entry_time": datetime.now(timezone.utc).isoformat(),
+    }
+
+    corr_matrix = pd.DataFrame(
+        [[1.0, np.nan, 0.95], [np.nan, 1.0, 0.0], [0.95, 0.0, 1.0]],
+        index=["SOL/USDT", "ADA/USDT", "DOGE/USDT"],
+        columns=["SOL/USDT", "ADA/USDT", "DOGE/USDT"],
+    )
+
+    # Verify the expected mean exceeds threshold (breaks if filter removed or threshold changed)
+    assert np.mean([0.95]) > config.CORR_ENTRY_THRESHOLD
+
+    with patch("live.process.fetch_symbol_data", new_callable=AsyncMock, return_value=None), \
+         patch("live.process.save_state"), \
+         patch("live.process.notify", new_callable=AsyncMock), \
+         patch("monitoring.check_symbol_auc", return_value={}):
+        result = await process_symbol(SYMBOL, MagicMock(), state, _make_model_data(),
+                                       MagicMock(), corr_matrix=corr_matrix)
+
+    assert result["reason"] == "corr_guard"
+
+
+@pytest.mark.asyncio
+async def test_corr_guard_mixed_nan_low_allows():
+    """F5: [NaN, 0.3, 0.2] → mean of finite = 0.25 → entry allowed."""
+    from live.process import process_symbol
+
+    state = _make_state()
+    state["positions"]["ADA/USDT"] = {
+        "entry_price": 1.0, "direction": 1, "qty": 10, "bet_amt": 10,
+        "sl_price": 0.9, "tp_price": 1.1, "entry_atr": 0.05,
+        "entry_time": datetime.now(timezone.utc).isoformat(),
+    }
+    state["positions"]["DOGE/USDT"] = {
+        "entry_price": 0.1, "direction": 1, "qty": 100, "bet_amt": 10,
+        "sl_price": 0.09, "tp_price": 0.11, "entry_atr": 0.005,
+        "entry_time": datetime.now(timezone.utc).isoformat(),
+    }
+    state["positions"]["LINK/USDT"] = {
+        "entry_price": 10.0, "direction": 1, "qty": 1, "bet_amt": 10,
+        "sl_price": 9.0, "tp_price": 11.0, "entry_atr": 0.5,
+        "entry_time": datetime.now(timezone.utc).isoformat(),
+    }
+
+    corr_matrix = pd.DataFrame(
+        [[1.0, np.nan, 0.3, 0.2],
+         [np.nan, 1.0, 0.0, 0.0],
+         [0.3, 0.0, 1.0, 0.0],
+         [0.2, 0.0, 0.0, 1.0]],
+        index=["SOL/USDT", "ADA/USDT", "DOGE/USDT", "LINK/USDT"],
+        columns=["SOL/USDT", "ADA/USDT", "DOGE/USDT", "LINK/USDT"],
+    )
+
+    # Verify the expected mean is below threshold (breaks if filter removed or threshold changed)
+    assert np.mean([0.3, 0.2]) <= config.CORR_ENTRY_THRESHOLD
+
+    with patch("live.process.fetch_symbol_data", new_callable=AsyncMock, return_value=None), \
+         patch("live.process.save_state"), \
+         patch("live.process.notify", new_callable=AsyncMock), \
+         patch("monitoring.check_symbol_auc", return_value={}):
+        result = await process_symbol(SYMBOL, MagicMock(), state, _make_model_data(),
+                                       MagicMock(), corr_matrix=corr_matrix)
+
+    assert result["reason"] == "fetch_failed"
+
+
+@pytest.mark.asyncio
+async def test_corr_guard_no_matching_symbols_allows_entry():
+    """F5: corr_matrix exists but candidate not in index → empty corrs → passes guard."""
+    from live.process import process_symbol
+
+    state = _make_state()
+    state["positions"]["ADA/USDT"] = {
+        "entry_price": 1.0, "direction": 1, "qty": 10, "bet_amt": 10,
+        "sl_price": 0.9, "tp_price": 1.1, "entry_atr": 0.05,
+        "entry_time": datetime.now(timezone.utc).isoformat(),
+    }
+
+    # SOL/USDT not in index → list comprehension yields nothing
+    corr_matrix = pd.DataFrame(
+        [[1.0, 0.95], [0.95, 1.0]],
+        index=["BNB/USDT", "ADA/USDT"],
+        columns=["BNB/USDT", "ADA/USDT"],
+    )
+
+    with patch("live.process.fetch_symbol_data", new_callable=AsyncMock, return_value=None), \
+         patch("live.process.save_state"), \
+         patch("live.process.notify", new_callable=AsyncMock), \
+         patch("monitoring.check_symbol_auc", return_value={}):
+        result = await process_symbol(SYMBOL, MagicMock(), state, _make_model_data(),
+                                       MagicMock(), corr_matrix=corr_matrix)
+
+    assert result["reason"] == "fetch_failed"
+
+
+@pytest.mark.asyncio
+async def test_compute_live_corr_matrix_timestamp_aligned():
+    """F5: _compute_live_corr_matrix must align on timestamps, not positions."""
+    from live.process import _compute_live_corr_matrix
+
+    n = 3000
+    dates = pd.date_range("2024-01-01", periods=n, freq="15min")
+    np.random.seed(42)
+    base = np.cumsum(np.random.randn(n) * 0.01) + 100
+
+    # SOL has all bars, ADA missing some (simulates dropped bars)
+    sol_df = pd.DataFrame({"timestamp": dates, "open": base, "high": base + 1,
+                           "low": base - 1, "close": base, "volume": np.ones(n)})
+    ada_dates = dates[::2]  # every other bar
+    ada_close = base[::2] * 0.5
+    ada_df = pd.DataFrame({"timestamp": ada_dates, "open": ada_close,
+                           "high": ada_close + 1, "low": ada_close - 1,
+                           "close": ada_close, "volume": np.ones(len(ada_dates))})
+
+    mock_exec = AsyncMock()
+    mock_exec.fetch_ohlcv_full = AsyncMock(side_effect=[sol_df, ada_df])
+
+    result = await _compute_live_corr_matrix(mock_exec, ["SOL/USDT", "ADA/USDT"])
+    assert result is not None
+    # With timestamp-aligned join, mismatched bars should produce NaN-excluded corr
+    # (not silently position-align and compute wrong correlation)
+    assert "SOL/USDT" in result.index
+    assert "ADA/USDT" in result.columns

@@ -129,20 +129,28 @@ def rank_average_cdf(prob_arrays, val_cdfs, mtypes):
 
     n = len(prob_arrays[0])
     rank_sum = np.zeros(n)
-    count = 0
+    count_arr = np.zeros(n)
 
     for probs, mtype in zip(prob_arrays, mtypes):
-        probs = np.asarray(probs)
+        probs = np.asarray(probs, dtype=float)
+        nan_mask = np.isnan(probs)
         if val_cdfs and mtype in val_cdfs:
             cdf = val_cdfs[mtype]
-            ranks = (np.searchsorted(cdf, probs) + 1).astype(float) / (len(cdf) + 1)
+            ranks = np.full_like(probs, np.nan)
+            valid = ~nan_mask
+            if valid.any():
+                ranks[valid] = (np.searchsorted(cdf, probs[valid]) + 1).astype(float) / (len(cdf) + 1)
         else:
             # No CDF available — use raw probability to avoid intra-batch timing
-            ranks = probs
-        rank_sum += ranks
-        count += 1
+            ranks = probs.copy()  # NaN preserved naturally
+        # Accumulate only non-NaN contributions per element
+        finite = ~np.isnan(ranks)
+        rank_sum = np.where(finite, rank_sum + ranks, rank_sum)
+        count_arr += finite.astype(float)
 
-    return rank_sum / max(count, 1)
+    result = np.full(rank_sum.shape, np.nan)
+    np.divide(rank_sum, count_arr, out=result, where=count_arr > 0)
+    return result
 
 
 def predict_ensemble(models_dict, X, feature_cols_dict=None, val_cdfs=None):
@@ -170,21 +178,25 @@ def predict_ensemble(models_dict, X, feature_cols_dict=None, val_cdfs=None):
                 probs = model.predict_proba(X_model)[:, 1]
             else:
                 probs = model.predict(X_model)
-            # Skip model if any predictions are NaN (matches predict_ensemble_single behavior)
-            if np.any(np.isnan(probs)):
-                continue
             prob_arrays.append(probs)
             mtypes.append(mtype)
         except Exception:
             continue  # skip failed model
 
     if not prob_arrays:
-        return np.full(len(X), 0.5)
+        return np.full(len(X), np.nan)
 
     if val_cdfs:
         return rank_average_cdf(prob_arrays, val_cdfs, mtypes)
     # Fallback: raw probability average (no intra-batch ranking to avoid timing)
-    return np.mean(prob_arrays, axis=0)
+    # Per-element NaN-safe mean matching rank_average_cdf pattern
+    stacked = np.array(prob_arrays, dtype=float)
+    finite = ~np.isnan(stacked)
+    counts = finite.sum(axis=0).astype(float)
+    sums = np.where(finite, stacked, 0.0).sum(axis=0)
+    result = np.full(sums.shape, np.nan)
+    np.divide(sums, counts, out=result, where=counts > 0)
+    return result
 
 
 def predict_ensemble_single(models_dict, X_row, feature_cols_dict=None,
@@ -254,7 +266,13 @@ def fit_calibrator(ensemble_probs, y_true):
 
 
 def apply_calibrator(calibrator, probs):
-    """Apply isotonic calibrator to probability array. Pass-through if None."""
+    """Apply isotonic calibrator to probability array. Pass-through if None.
+    NaN values are preserved (not passed to IsotonicRegression)."""
     if calibrator is None:
         return probs
-    return calibrator.predict(probs)
+    mask = np.isnan(probs)
+    if mask.all():
+        return probs
+    result = probs.copy()
+    result[~mask] = calibrator.predict(probs[~mask])
+    return result

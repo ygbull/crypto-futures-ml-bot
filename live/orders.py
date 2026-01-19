@@ -24,6 +24,7 @@ async def execute_entry(symbol: str, direction: int, amount_usdt: float,
         return {"price": price, "qty": qty, "entry_fee": config.FEE_MAKER}
 
     order_id = None
+    already_filled = 0.0
     try:
         ticker = await exec_.exchange.fetch_ticker(symbol)
         # Place limit at bid (long) or ask (short) for maker fee
@@ -128,17 +129,55 @@ async def execute_entry(symbol: str, direction: int, amount_usdt: float,
 
     except Exception as e:
         logger.error("Entry failed for %s: %s", symbol, e)
+        _cancel_failed = False
         if order_id:
             try:
                 await exec_.exchange.cancel_order(order_id, symbol)
                 logger.info("Cancelled orphaned order %s for %s", order_id, symbol)
             except Exception:
-                logger.critical("ORPHANED ORDER %s for %s -- manual intervention needed",
-                                order_id, symbol)
+                _cancel_failed = True
+            # Always verify fill state (regardless of cancel result)
+            try:
+                _final = await exec_.exchange.fetch_order(order_id, symbol)
+                already_filled = max(already_filled, float(_final.get("filled") or 0))
+            except Exception:
+                if _cancel_failed:
+                    logger.critical("ORPHANED ORDER %s for %s -- unverifiable state",
+                                    order_id, symbol)
+                    try:
+                        await notify(
+                            f"CRITICAL: Orphaned order {order_id} for {symbol} -- "
+                            f"cancel failed, fill state unknown. Manual check required!")
+                    except Exception:
+                        pass
+        # Close known partial fill
+        if already_filled > 0:
+            try:
+                close_side = "sell" if side == "buy" else "buy"
+                await exec_.exchange.create_order(
+                    symbol, "market", close_side, already_filled,
+                    params={"reduceOnly": True},
+                )
+                logger.warning("Closed orphaned partial fill: %s %.6f %s",
+                               close_side, already_filled, symbol)
+                await notify(
+                    f"WARNING: Closed orphaned partial fill {symbol}: {already_filled}")
+            except Exception as close_err:
+                logger.critical(
+                    "FAILED to close orphaned partial fill %s: %s", symbol, close_err)
                 try:
-                    await notify(f"CRITICAL: Orphaned order {order_id} for {symbol} -- check exchange")
+                    await notify(
+                        f"CRITICAL: Orphaned partial fill on {symbol}: "
+                        f"{already_filled} qty. Manual intervention required!")
                 except Exception:
                     pass
+        elif _cancel_failed:
+            logger.critical("ORPHANED ORDER %s for %s -- manual intervention needed",
+                            order_id, symbol)
+            try:
+                await notify(f"CRITICAL: Orphaned order {order_id} for {symbol} -- check exchange")
+            except Exception:
+                pass
         try:
             await notify(f"ERROR: Entry failed for {symbol}: {e}")
         except Exception:

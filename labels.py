@@ -120,7 +120,6 @@ def add_trend_aligned_labels(
         labels[i] = 1 if net_r > 0 else 0
 
     d["y"] = labels
-    d["trade_dir"] = directions
 
     d = d.dropna(subset=["y"]).reset_index(drop=True)
     d["y"] = d["y"].astype(int)

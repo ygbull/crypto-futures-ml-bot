@@ -33,7 +33,7 @@ async def _live_safe_fetch(coro, label, fallback=None, timeout=30):
         return fallback if fallback is not None else pd.DataFrame()
 
 
-async def fetch_symbol_data(symbol: str, exec_, btc_df: pd.DataFrame, macro_df: pd.DataFrame = None, btc_enriched: pd.DataFrame = None):
+async def fetch_symbol_data(symbol: str, exec_, btc_df: pd.DataFrame, macro_df: pd.DataFrame = None, btc_enriched: pd.DataFrame = None, btc_dvol_df: pd.DataFrame = None):
     """Fetch all data needed for feature computation (same as training)."""
     df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.LIVE_OHLCV_LIMIT)
     df = _drop_incomplete_bar(df, config.TIMEFRAME)
@@ -83,6 +83,7 @@ async def fetch_symbol_data(symbol: str, exec_, btc_df: pd.DataFrame, macro_df: 
         funding_df=funding, oi_df=oi, cross_dfs=cross,
         taker_vol_df=taker_vol, ls_ratio_df=ls_ratio, htf_dfs=htf_dfs,
         dvol_df=dvol, macro_df=macro_df, liq_df=liq,
+        btc_dvol_df=btc_dvol_df,
     )
     if df_feat.empty:
         return None

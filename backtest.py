@@ -282,7 +282,7 @@ def backtest_bidirectional_quant(
     }
 
 
-async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | None, macro_df: pd.DataFrame | None = None):
+async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | None, macro_df: pd.DataFrame | None = None, btc_dvol_df: pd.DataFrame | None = None):
     fname = symbol_to_filename(symbol)
     saved = load(f"{config.MODEL_DIR}/{fname}.joblib")
 
@@ -312,6 +312,7 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
         funding_df=funding, oi_df=oi, cross_dfs=cross,
         taker_vol_df=taker_vol, ls_ratio_df=ls_ratio, htf_dfs=htf_dfs,
         dvol_df=dvol, macro_df=macro_df, liq_df=liq,
+        btc_dvol_df=btc_dvol_df,
     )
 
     ds = add_trend_aligned_labels(
@@ -379,11 +380,12 @@ async def main():
     exec_ = AsyncExecutor(config.EXCHANGE_ID, config.API_KEY, config.API_SECRET, config.DEFAULT_MARKET_TYPE, use_pro=False)
     btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
     macro_df = await exec_.fetch_macro_data()
+    btc_dvol_df = await exec_.fetch_dvol(currency="BTC", limit=38000)
 
     try:
         print("\n=== Walk-Forward Backtest (Rolling Models) ===")
         for s in config.SYMBOLS:
-            await run_symbol(s, exec_, btc_df, macro_df)
+            await run_symbol(s, exec_, btc_df, macro_df, btc_dvol_df=btc_dvol_df)
     finally:
         await exec_.close()
 

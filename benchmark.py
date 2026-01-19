@@ -17,6 +17,7 @@ from utils import symbol_to_filename
 async def main():
     exec_ = AsyncExecutor(config.EXCHANGE_ID, config.API_KEY, config.API_SECRET, config.DEFAULT_MARKET_TYPE)
     btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
+    btc_dvol_df = await exec_.fetch_dvol(currency="BTC", limit=38000)
 
     print(f"{'Symbol':<12} {'Model ROI':>10} {'Buy&Hold':>10} {'Model PF':>9} {'Model WR':>9} {'Model DD':>9} {'B&H MaxDD':>10}")
     print("-" * 82)
@@ -42,6 +43,7 @@ async def main():
             df_feat, feature_cols = add_features(
                 df, btc_df=btc_df if symbol != "BTC/USDT" else None,
                 funding_df=funding, oi_df=oi, cross_dfs=cross, htf_dfs=htf_dfs,
+                btc_dvol_df=btc_dvol_df,
             )
             ds = add_trend_aligned_labels(
                 df_feat, config.H, config.FEE_ENTRY, config.FEE_EXIT,
