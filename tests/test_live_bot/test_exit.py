@@ -63,8 +63,8 @@ def test_compute_bars_held_from_entry_time():
     entry = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
     pos = {"entry_time": entry, "bars_held": 0}
     result = _compute_bars_held(pos)
-    # 2 hours / 15 min = 8 bars
-    assert result == 8
+    expected = int(2 * 60 / config.BAR_MINUTES)  # 2 hours in bars
+    assert result == expected
 
 
 def test_compute_bars_held_just_entered():
@@ -190,7 +190,9 @@ def test_compute_bars_held_returns_positive_for_old_position():
     """_compute_bars_held should return >0 for positions entered hours ago."""
     pos = {"entry_time": (datetime.now(timezone.utc) - timedelta(hours=4)).isoformat()}
     bars_held = _compute_bars_held(pos)
-    assert bars_held >= 15, f"4h ago should be ~16 bars (15m each), got {bars_held}"
+    expected_min = int(4 * 60 / config.BAR_MINUTES) - 1  # allow 1-bar rounding
+    assert bars_held >= expected_min, \
+        f"4h ago should be ~{int(4*60/config.BAR_MINUTES)} bars ({config.BAR_MINUTES}m each), got {bars_held}"
 
 
 # ── H6: NaN ATR must prevent entry ──
@@ -266,3 +268,24 @@ def test_check_exit_stale_uses_current_vol_regime():
         "Bug 2: check_exit STALE must respond differently to different vol_regime_pct values. "
         "High vol should have tighter STALE threshold than low vol."
     )
+
+
+def test_check_exit_stale_disabled_when_time_limit_early_zero():
+    """Bug 6: TIME_LIMIT_EARLY=0 should disable STALE entirely, matching trade_sim.py:55."""
+    orig = config.TIME_LIMIT_EARLY
+    try:
+        config.TIME_LIMIT_EARLY = 0
+        pos = {
+            "entry_price": 100.0, "direction": 1,
+            "sl_price": 90.0, "tp_price": 115.0,
+        }
+        # float_r = (97/100) - 1 = -0.03, well below STALE_THRESHOLD (-0.003)
+        should_exit, _, reason = check_exit(
+            pos, current_high=100, current_low=96,
+            current_close=97.0, bars_held=5, vol_regime_pct=0.5,
+        )
+        assert not should_exit, (
+            "STALE must NOT trigger when TIME_LIMIT_EARLY=0 (trade_sim.py guards with > 0)"
+        )
+    finally:
+        config.TIME_LIMIT_EARLY = orig

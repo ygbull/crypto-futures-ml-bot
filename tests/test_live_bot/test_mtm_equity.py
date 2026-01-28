@@ -26,8 +26,8 @@ def test_compute_mtm_equity_single_long_loss():
             }
         },
     }
-    # 500 * 1 * (95-100)/100 = 500 * (-0.05) = -25
-    assert compute_mtm_equity(state) == pytest.approx(9975.0)
+    # raw_r = -0.05, net_r = -0.05 - 0.0007 = -0.0507, 500 * -0.0507 = -25.35
+    assert compute_mtm_equity(state) == pytest.approx(9974.65)
 
 
 def test_compute_mtm_equity_single_short_loss():
@@ -41,8 +41,8 @@ def test_compute_mtm_equity_single_short_loss():
             }
         },
     }
-    # 500 * (-1) * (105-100)/100 = 500 * (-0.05) = -25
-    assert compute_mtm_equity(state) == pytest.approx(9975.0)
+    # raw_r = -0.05, net_r = -0.05 - 0.0007 = -0.0507, 500 * -0.0507 = -25.35
+    assert compute_mtm_equity(state) == pytest.approx(9974.65)
 
 
 def test_compute_mtm_equity_multiple_positions():
@@ -60,9 +60,9 @@ def test_compute_mtm_equity_multiple_positions():
             },
         },
     }
-    # SOL: 1000 * 1 * (103-100)/100 = +30
-    # DOGE: 500 * 1 * (0.095-0.10)/0.10 = 500 * (-0.05) = -25
-    assert compute_mtm_equity(state) == pytest.approx(10005.0)
+    # SOL: 1000 * (0.03 - 0.0007) = 29.3
+    # DOGE: 500 * (-0.05 - 0.0007) = -25.35
+    assert compute_mtm_equity(state) == pytest.approx(10003.95)
 
 
 def test_compute_mtm_equity_missing_last_price():
@@ -76,7 +76,8 @@ def test_compute_mtm_equity_missing_last_price():
             }
         },
     }
-    assert compute_mtm_equity(state) == 10000.0
+    # raw_r=0, net_r=-0.0007, 500 * -0.0007 = -0.35
+    assert compute_mtm_equity(state) == pytest.approx(9999.65)
 
 
 def test_compute_mtm_equity_zero_entry_price_guard():
@@ -97,6 +98,63 @@ def test_compute_mtm_equity_zero_entry_price_guard():
 # ── A7-A9: DD scaling with MTM equity ──
 
 
+def test_mtm_equity_subtracts_fees():
+    """Bug 1: compute_mtm_equity must subtract entry+exit fees from unrealized return."""
+    state = {
+        "equity": 10000.0,
+        "positions": {
+            "BTC/USDT": {
+                "entry_price": 50000.0,
+                "last_price": 51000.0,   # 2% gain
+                "direction": 1,
+                "bet_amt": 500.0,
+                "entry_fee": 0.0002,     # maker fee
+            }
+        }
+    }
+    mtm = compute_mtm_equity(state)
+    expected = 10000.0 + 500.0 * (0.02 - 0.0002 - config.FEE_EXIT)
+    assert abs(mtm - expected) < 0.01, f"Expected {expected}, got {mtm}"
+
+
+def test_mtm_equity_fee_uses_position_entry_fee():
+    """Bug 1: compute_mtm_equity should use per-position entry_fee."""
+    state = {
+        "equity": 10000.0,
+        "positions": {
+            "BTC/USDT": {
+                "entry_price": 50000.0,
+                "last_price": 50000.0,  # flat
+                "direction": 1,
+                "bet_amt": 500.0,
+                "entry_fee": 0.0005,     # taker fee (higher)
+            }
+        }
+    }
+    mtm = compute_mtm_equity(state)
+    expected = 10000.0 - 500.0 * (0.0005 + config.FEE_EXIT)
+    assert abs(mtm - expected) < 0.01
+
+
+def test_mtm_equity_fee_fallback_no_entry_fee():
+    """Bug 1: When position lacks entry_fee, fall back to config.FEE_ENTRY."""
+    state = {
+        "equity": 10000.0,
+        "positions": {
+            "BTC/USDT": {
+                "entry_price": 50000.0,
+                "last_price": 50000.0,
+                "direction": 1,
+                "bet_amt": 500.0,
+                # no entry_fee key -- should fall back
+            }
+        }
+    }
+    mtm = compute_mtm_equity(state)
+    expected = 10000.0 - 500.0 * (config.FEE_ENTRY + config.FEE_EXIT)
+    assert abs(mtm - expected) < 0.01
+
+
 def test_dd_halt_triggered_by_unrealized_loss():
     """A7: Core bug scenario — unrealized loss should trigger DD halt."""
     state = {
@@ -110,8 +168,8 @@ def test_dd_halt_triggered_by_unrealized_loss():
         },
     }
     mtm = compute_mtm_equity(state)
-    # 10000 * (83-100)/100 = -1700 → MTM = 8300 → DD = -17%
-    assert mtm == pytest.approx(8300.0)
+    # 10000 * (-0.17 - 0.0007) = -1707 → MTM = 8293 → DD = -17.07%
+    assert mtm == pytest.approx(8293.0)
     assert compute_dd_scale(mtm, 10000.0) == 0.0  # halted
 
     # Verify the old (buggy) behavior would NOT halt
@@ -136,9 +194,9 @@ def test_dd_halt_triggered_by_mtm_peak_drawdown():
             }
         },
     }
-    # Now position is flat → MTM = 10000
+    # Now position is flat → raw_r=0, net_r=-0.0007, 5000 * -0.0007 = -3.5 → MTM = 9996.5
     mtm = compute_mtm_equity(state)
-    assert mtm == pytest.approx(10000.0)
+    assert mtm == pytest.approx(9996.5)
 
     # DD = (10000-11000)/11000 = -9.09% → in reduction zone
     dd_scale = compute_dd_scale(mtm, state["peak_equity"])
@@ -161,19 +219,19 @@ def test_reduced_sizing_under_mtm_drawdown():
         },
     }
     mtm = compute_mtm_equity(state)
-    # 10000 * (92.5-100)/100 = -750 → MTM = 9250 → DD = -7.5%
-    assert mtm == pytest.approx(9250.0)
+    # 10000 * (-0.075 - 0.0007) = -757 → MTM = 9243
+    assert mtm == pytest.approx(9243.0)
 
     dd_scale = compute_dd_scale(mtm, 10000.0)
-    # -7.5% is between DD_REDUCE_START (-5%) and DD_REDUCE_FULL (-10%)
+    # -7.57% is between DD_REDUCE_START (-5%) and DD_REDUCE_FULL (-10%)
     assert 0.25 < dd_scale < 1.0
 
-    # Fractional sizing with MTM: 9250 * 0.02 = 185
+    # Fractional sizing with MTM: 9243 * 0.02 = 184.86
     bet_mtm = mtm * config.FRAC_PER_TRADE
     # Without fix: 10000 * 0.02 = 200
     bet_realized = state["equity"] * config.FRAC_PER_TRADE
     assert bet_mtm < bet_realized
-    assert bet_mtm == pytest.approx(185.0)
+    assert bet_mtm == pytest.approx(184.86)
 
 
 # ── A10-A12: Peak equity tracking ──
@@ -258,12 +316,12 @@ def test_peak_equity_updated_from_mtm_on_exit():
 
     # SOL should be deleted
     assert "SOL/USDT" not in state["positions"]
-    # DOGE still open: unrealized = 5000 * (0.114-0.10)/0.10 = 5000 * 0.14 = 700
-    # MTM = realized_equity + 700
-    expected_mtm = state["equity"] + 700.0
+    # DOGE still open: 5000 * (0.14 - 0.0007) = 5000 * 0.1393 = 696.5
+    # MTM = realized_equity + 696.5
+    expected_mtm = state["equity"] + 696.5
     # Peak should capture this MTM if it exceeds old peak (9500)
     assert state["peak_equity"] >= min(expected_mtm, state["peak_equity"])
-    # The MTM (realized + 700) should be > 9500 since realized ≈ 9000 + ~10
+    # The MTM (realized + ~696) should be > 9500 since realized ≈ 9000 + ~10
     assert state["peak_equity"] == pytest.approx(expected_mtm, abs=5.0)
 
 
@@ -280,12 +338,12 @@ def test_peak_equity_updated_from_mtm_each_cycle():
         },
     }
     mtm = compute_mtm_equity(state)
-    # 5000 * (106-100)/100 = +300 → MTM = 10100
-    assert mtm == pytest.approx(10100.0)
+    # 5000 * (0.06 - 0.0007) = 296.5 → MTM = 10096.5
+    assert mtm == pytest.approx(10096.5)
 
     # Simulate cycle-end peak update
     state["peak_equity"] = max(state["peak_equity"], mtm)
-    assert state["peak_equity"] == pytest.approx(10100.0)
+    assert state["peak_equity"] == pytest.approx(10096.5)
 
 
 # ── A13-A14: Migration and persistence ──
@@ -302,12 +360,12 @@ def test_mtm_equity_after_startup_migration():
             }
         },
     }
-    # Should default to entry_price → unrealized = 0
-    assert compute_mtm_equity(state) == 10000.0
+    # Should default to entry_price → raw_r=0, net_r=-0.0007 → 500 * -0.0007 = -0.35
+    assert compute_mtm_equity(state) == pytest.approx(9999.65)
 
     # After first cycle updates last_price
     state["positions"]["SOL/USDT"]["last_price"] = 95.0
-    assert compute_mtm_equity(state) == pytest.approx(9975.0)
+    assert compute_mtm_equity(state) == pytest.approx(9974.65)
 
 
 def test_last_price_persisted_via_cycle_end_save():
@@ -337,7 +395,8 @@ def test_last_price_persisted_via_cycle_end_save():
         with open(tmp_path) as f:
             loaded = json.load(f)
         assert loaded["positions"]["SOL/USDT"]["last_price"] == 105.0
-        assert compute_mtm_equity(loaded) == pytest.approx(10025.0)
+        # 500 * (0.05 - 0.0007) = 24.65 → MTM = 10024.65
+        assert compute_mtm_equity(loaded) == pytest.approx(10024.65)
     finally:
         os.unlink(tmp_path)
 
@@ -390,8 +449,8 @@ def test_vol_targeting_day_return_uses_mtm():
         "prev_day_equity": 10000.0,
     }
 
-    # MTM = 10000 + 5000 * 1 * (110 - 100) / 100 = 10000 + 500 = 10500
-    mtm_eq = 10500.0
+    # MTM = 10000 + 5000 * (0.10 - 0.0007) = 10000 + 496.5 = 10496.5
+    mtm_eq = 10496.5
 
     # Mock datetime.now to return 2026-04-04 (next day)
     from datetime import datetime, timezone
@@ -401,10 +460,90 @@ def test_vol_targeting_day_return_uses_mtm():
         mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
         _record_daily_return(state, mtm_eq)
 
-    # Day return should use MTM: (10500 - 10000) / 10000 = 0.05
+    # Day return should use MTM: (10496.5 - 10000) / 10000 = 0.04965
     assert len(state.get("daily_returns", [])) == 1
-    assert abs(state["daily_returns"][0] - 0.05) < 1e-10, \
-        f"Expected 0.05, got {state['daily_returns'][0]}"
+    assert abs(state["daily_returns"][0] - 0.04965) < 1e-10, \
+        f"Expected 0.04965, got {state['daily_returns'][0]}"
     # prev_day_equity should be set to MTM, not realized
-    assert state["prev_day_equity"] == 10500.0
+    assert state["prev_day_equity"] == 10496.5
     assert state["last_equity_date"] == "2026-04-04"
+
+
+# ── Bug 5 (audit): MTM equity must include funding costs ──
+
+
+def test_mtm_equity_includes_funding_long():
+    """Bug 5: Funding costs subtracted from long MTM."""
+    # bars_held = enough for exactly 3 funding settlements (8h each = 480 min)
+    bars_for_3_settlements = int(3 * 480 / config.BAR_MINUTES)
+    state = {
+        "equity": 10000.0,
+        "positions": {
+            "SOL/USDT": {
+                "entry_price": 100.0, "last_price": 102.0,
+                "direction": 1, "bet_amt": 1000.0,
+                "entry_fee": config.FEE_ENTRY,
+                "funding_rates": [0.0001, 0.0001, 0.0001],
+                "bars_held": bars_for_3_settlements,
+            }
+        }
+    }
+    mtm = compute_mtm_equity(state)
+    # raw_r=0.02, fees=0.0007, funding: 3 settlements * 0.0001 = 0.0003
+    expected = 10000.0 + 1000.0 * (0.02 - 0.0007 - 0.0003)
+    assert mtm == pytest.approx(expected, abs=0.01)
+
+
+def test_mtm_equity_includes_funding_short():
+    """Bug 5: Shorts receive funding (added to MTM)."""
+    bars_for_3_settlements = int(3 * 480 / config.BAR_MINUTES)
+    state = {
+        "equity": 10000.0,
+        "positions": {
+            "SOL/USDT": {
+                "entry_price": 100.0, "last_price": 98.0,
+                "direction": -1, "bet_amt": 1000.0,
+                "entry_fee": config.FEE_ENTRY,
+                "funding_rates": [0.0001, 0.0001, 0.0001],
+                "bars_held": bars_for_3_settlements,
+            }
+        }
+    }
+    mtm = compute_mtm_equity(state)
+    # raw_r=0.02, fees=0.0007, funding added for short: +3*0.0001=0.0003
+    expected = 10000.0 + 1000.0 * (0.02 - 0.0007 + 0.0003)
+    assert mtm == pytest.approx(expected, abs=0.01)
+
+
+def test_mtm_equity_no_funding_rates_unchanged():
+    """Bug 5: Missing funding_rates key -> no funding applied (backward compat)."""
+    state = {
+        "equity": 10000.0,
+        "positions": {
+            "SOL/USDT": {
+                "entry_price": 100.0, "last_price": 102.0,
+                "direction": 1, "bet_amt": 1000.0,
+            }
+        }
+    }
+    mtm = compute_mtm_equity(state)
+    expected = 10000.0 + 1000.0 * (0.02 - config.FEE_ENTRY - config.FEE_EXIT)
+    assert mtm == pytest.approx(expected, abs=0.01)
+
+
+def test_mtm_equity_nan_funding_rates_safe():
+    """Bug 5: All-NaN funding_rates -> zero funding cost."""
+    state = {
+        "equity": 10000.0,
+        "positions": {
+            "SOL/USDT": {
+                "entry_price": 100.0, "last_price": 102.0,
+                "direction": 1, "bet_amt": 1000.0,
+                "funding_rates": [float("nan"), float("nan")],
+                "bars_held": 96,
+            }
+        }
+    }
+    mtm = compute_mtm_equity(state)
+    expected = 10000.0 + 1000.0 * (0.02 - config.FEE_ENTRY - config.FEE_EXIT)
+    assert mtm == pytest.approx(expected, abs=0.01)

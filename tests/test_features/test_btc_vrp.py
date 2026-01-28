@@ -15,7 +15,7 @@ M = config.BAR_MULT
 def _make_ohlcv(n=5000, seed=42):
     """Generate synthetic OHLCV bars."""
     np.random.seed(seed)
-    timestamps = pd.date_range("2023-01-01", periods=n, freq="15min", tz="UTC")
+    timestamps = pd.date_range("2023-01-01", periods=n, freq=f"{config.BAR_MINUTES}min", tz="UTC")
     prices = 100.0 + np.cumsum(np.random.normal(0, 0.3, n))
     prices = np.maximum(prices, 10.0)
     return pd.DataFrame({
@@ -174,11 +174,12 @@ def test_btc_vrp_live_parity():
 
 
 def test_btc_rv_needs_sufficient_bars():
-    """With <2880 BTC bars, btc_rv_30d_annual falls back to 0.0 → btc_vrp = btc_dvol."""
-    n = 5000
+    """With insufficient BTC bars, btc_rv_30d_annual falls back to 0.0 → btc_vrp = btc_dvol."""
+    rv_window = 30 * 24 * config.BAR_MULT  # 30-day GK vol warmup
+    n = max(5000, rv_window + 2000)
     df = _make_ohlcv(n=n)
-    # Only 2000 BTC bars — insufficient for 30-day GK vol (needs 2880)
-    btc_df = _make_ohlcv(n=2000, seed=99)
+    # Insufficient BTC bars for 30-day GK vol
+    btc_df = _make_ohlcv(n=rv_window // 2, seed=99)
     dvol_val = 55.0
     btc_dvol_df = _make_btc_dvol(df["timestamp"], dvol_value=dvol_val)
 

@@ -80,9 +80,11 @@ def test_btc_ohlcv_limit_covers_vrp_warmup():
     # Verify the formula references the 30-day window
     assert "30 * 24" in src, \
         "live/bot.py _btc_limit must reference 30 * 24 * BAR_MULT for VRP warmup"
-    # Verify config constant alone is insufficient
-    assert config.LIVE_OHLCV_LIMIT < required_bars, \
-        f"LIVE_OHLCV_LIMIT={config.LIVE_OHLCV_LIMIT} >= {required_bars}"
+    # Verify bot.py handles the case where LIVE_OHLCV_LIMIT may be insufficient
+    # At M=4 (15m), required=2880 > LIVE_OHLCV_LIMIT=2500, so _btc_limit extends it
+    # At M=1 (1h), required=720 < LIVE_OHLCV_LIMIT=2500, so max() picks LIVE_OHLCV_LIMIT
+    assert "max(" in src, \
+        "live/bot.py _btc_limit must use max() to handle both timeframe cases"
 
 
 def test_bot_forwards_btc_dvol_df_to_process_symbol():

@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from backtest import build_rolling_predictions, backtest_bidirectional_quant
+from backtest import build_rolling_predictions, backtest_bidirectional_quant, remap_model_windows
 import config
 
 
@@ -273,10 +273,11 @@ def test_backtest_frozen_reference():
     assert res["n_trades"] > 0, "Must produce trades with p=0.65, br=0.40"
 
     # ---- FROZEN REFERENCE VALUES ----
-    assert res["n_trades"] == 48
-    assert abs(res["final_equity"] - 1021.6296) < 0.01
-    assert abs(res["sharpe"] - 3.0801) < 0.01
-    assert res["exit_reasons"] == {'STALE': 19, 'TIME': 27, 'TP': 1, 'SL': 1}
+    # Updated 2026-04-08: switched to 1h timeframe (BAR_MULT=1, H=12)
+    assert res["n_trades"] == 183
+    assert abs(res["final_equity"] - 956.0998) < 0.01
+    assert abs(res["sharpe"] - (-5.2495)) < 0.01
+    assert res["exit_reasons"] == {'TIME': 116, 'STALE': 67}
 
 
 def test_signal_prefilter_matches_bar_by_bar():
@@ -367,3 +368,75 @@ def test_backtest_uses_cooldown_jump():
     assert "i += cooldown" in source, "Must jump over cooldown bars"
     # Old pattern should be gone
     assert "cooldown -= 1" not in source, "Bar-by-bar cooldown decrement must be removed"
+
+
+# ---- cutoff_ts remap tests ----
+
+
+def _make_mock_model_const(prob_val):
+    """Mock model returning constant probability."""
+    class ConstModel:
+        def predict_proba(self, X):
+            n = X.shape[0]
+            p = np.full(n, prob_val)
+            return np.column_stack([1 - p, p])
+    return ConstModel()
+
+
+def test_build_rolling_predictions_remaps_shifted_cutoff_ts():
+    """Remap cutoff_ts to correct indices when data has shifted."""
+    ds = _make_test_ds(2000)
+    # Build models at indices 500 and 1000 with cutoff_ts
+    models_list = [
+        {"cutoff_idx": 500, "cutoff_ts": str(ds["timestamp"].iloc[500]),
+         "model": _make_mock_model_const(0.7), "base_rate": 0.40},
+        {"cutoff_idx": 1000, "cutoff_ts": str(ds["timestamp"].iloc[1000]),
+         "model": _make_mock_model_const(0.3), "base_rate": 0.45},
+    ]
+    # Shift data: drop first 200 rows, extend at end
+    shift = 200
+    ds_shifted = ds.iloc[shift:].reset_index(drop=True)
+    new_ts = pd.date_range(
+        ds_shifted["timestamp"].iloc[-1] + pd.Timedelta(minutes=15),
+        periods=shift, freq="15min",
+    )
+    new_rows = pd.DataFrame({
+        "timestamp": new_ts, "open": 100.0, "high": 101.0, "low": 99.0,
+        "close": 100.0, "volume": 1000.0, "atr14": 2.0, "adx14": 25.0,
+        "ema200": 95.0,
+    })
+    ds_shifted = pd.concat([ds_shifted, new_rows], ignore_index=True)
+
+    # Remap and verify segment boundaries via base_rates
+    _, base_rates = build_rolling_predictions(ds_shifted, models_list, ["atr14"])
+    # After shift of 200, the remapped indices should be 300 and 800
+    # base_rates[300:800] should be 0.40, [800:] should be 0.45
+    assert base_rates[301] == 0.40
+    assert base_rates[799] == 0.40
+    assert base_rates[801] == 0.45
+
+
+def test_build_rolling_predictions_drops_unremappable_window():
+    """Window with cutoff_ts not in dataset is excluded (fail-closed)."""
+    ds = _make_test_ds(1000)
+    models_list = [
+        {"cutoff_idx": 500, "cutoff_ts": "2099-01-01 00:00:00",  # not in dataset
+         "model": _make_mock_model(), "base_rate": 0.42},
+    ]
+    prob, base_rates = build_rolling_predictions(ds, models_list, ["atr14"])
+    # Unremappable window dropped: all defaults
+    assert np.all(prob == 0.5)
+    assert np.all(base_rates == 0.40)
+
+
+def test_build_rolling_predictions_keeps_legacy_without_cutoff_ts():
+    """Legacy models without cutoff_ts work as before."""
+    ds = _make_test_ds(1000)
+    models_list = [
+        {"cutoff_idx": 100, "model": _make_mock_model(), "base_rate": 0.42},
+        {"cutoff_idx": 500, "model": _make_mock_model(), "base_rate": 0.44},
+    ]
+    prob, base_rates = build_rolling_predictions(ds, models_list, ["atr14"])
+    assert prob.shape == (1000,)
+    assert base_rates[200] == 0.42
+    assert base_rates[700] == 0.44
