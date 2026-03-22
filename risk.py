@@ -77,6 +77,10 @@ def compute_dd_scale(equity, peak_equity):
 def compute_mtm_equity(state):
     """Mark-to-market equity: realized equity + unrealized P&L from open positions.
 
+    Subtracts entry fee, exit fee, and accumulated funding costs from
+    unrealized return, matching the backtest bar_mtm computation
+    (candidates.py) for DD scaling / vol targeting parity.
+
     Uses each position's ``last_price`` (updated each cycle during exit-check
     OHLCV fetch).  Falls back to ``entry_price`` when ``last_price`` is missing
     (first cycle after restart / migration), giving unrealized = 0.
@@ -88,5 +92,21 @@ def compute_mtm_equity(state):
         d = pos["direction"]
         if entry_p > 0:
             raw_r = d * (last_p - entry_p) / entry_p
-            equity += pos["bet_amt"] * raw_r
+            entry_fee = pos.get("entry_fee", config.FEE_ENTRY)
+            net_r = raw_r - (entry_fee + config.FEE_EXIT)
+            # Funding costs (mirrors live/exit.py pattern)
+            fr_list = pos.get("funding_rates", [])
+            if fr_list:
+                bars_held = pos.get("bars_held", 0)
+                if bars_held > 0:
+                    avg_funding = float(np.nanmean(fr_list))
+                    if np.isnan(avg_funding):
+                        avg_funding = 0.0
+                    hold_minutes = bars_held * config.BAR_MINUTES
+                    n_settlements = hold_minutes / 480.0
+                    if d == 1:
+                        net_r -= n_settlements * avg_funding
+                    else:
+                        net_r += n_settlements * avg_funding
+            equity += pos["bet_amt"] * net_r
     return equity

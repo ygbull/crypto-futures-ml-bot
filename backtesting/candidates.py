@@ -159,17 +159,39 @@ def precompute_candidates(symbol, ds, prob, base_rates, test_start,
         bar_mtm = {}
         # --- Daily mark-to-market (EOD unrealized return per calendar day) ---
         daily_mtm = {}
+        # Precompute cumulative funding sum for O(k) instead of O(k²)
+        _fund_cumsum = None
+        if has_funding:
+            _fund_slice = funding_arr[entry_i:exit_i + 1].copy()
+            _nan_mask = np.isnan(_fund_slice)
+            _fund_slice[_nan_mask] = 0.0
+            _fund_cumsum = np.cumsum(_fund_slice)
+            _count_cumsum = np.cumsum(~_nan_mask).astype(float)
         for b in range(max(1, exit_i - entry_i + 1)):
             bi = entry_i + b
             if bi >= n:
                 break
-            bar_close = float(close_arr[bi])
-            if direction == 1:
-                unreal_gross = (bar_close / entry_price) - 1.0
+            if bi == exit_i:
+                # Exit bar: use actual realized net_r (not close-based approximation)
+                unreal_net = net_r
             else:
-                unreal_gross = (entry_price - bar_close) / entry_price
-            # Approximate unrealized net return (subtract entry+exit fees)
-            unreal_net = unreal_gross - (config.FEE_ENTRY + config.FEE_EXIT)
+                bar_close = float(close_arr[bi])
+                if direction == 1:
+                    unreal_gross = (bar_close / entry_price) - 1.0
+                else:
+                    unreal_gross = (entry_price - bar_close) / entry_price
+                # Approximate unrealized net return (subtract entry+exit fees + funding)
+                unreal_net = unreal_gross - (config.FEE_ENTRY + config.FEE_EXIT)
+                if _fund_cumsum is not None and b > 0:
+                    bars_so_far = b
+                    hold_min = bars_so_far * bar_minutes
+                    n_settle = hold_min / 480.0
+                    cnt = _count_cumsum[b]
+                    avg_fr = _fund_cumsum[b] / cnt if cnt > 0 else 0.0
+                    if direction == 1:
+                        unreal_net -= n_settle * avg_fr
+                    else:
+                        unreal_net += n_settle * avg_fr
             bar_mtm[ts_arr[bi]] = unreal_net          # bar-level key (no future drift)
             bar_date = pd.Timestamp(date_arr[bi])
             daily_mtm[bar_date] = unreal_net           # day-level key (last bar of day wins)

@@ -459,6 +459,22 @@ def test_crash_recovery_zero_fill_needs_batch_save():
 
 # ── Bug Fix: _handle_exit_result uses per-position entry_fee ──
 
+def test_handle_exit_filled_none_treated_as_full_fill():
+    """Bug 2 defense-in-depth: result with filled=None should be treated as full fill."""
+    pos = _make_pos(entry_price=50000.0, direction=1, qty=0.01, bet_amt=500.0)
+    state = _make_state(pos_symbol="BTC/USDT", pos=pos)
+
+    # filled=None in result -- should be treated as full fill
+    result = {"price": 50500.0, "filled": None}
+    with patch("live.exit.save_state"), \
+         patch("live.exit.log_trade"), \
+         patch("monitoring.record_prediction"):
+        status = live_bot._handle_exit_result(result, "BTC/USDT", pos, state, "SL", 10, "POLL")
+    # Should NOT return "zero_fill" -- that would mean None bypassed the guard
+    assert status == "closed"
+    assert "BTC/USDT" not in state["positions"]
+
+
 def test_handle_exit_uses_position_entry_fee():
     """P&L must use position's entry_fee (taker) instead of config.FEE_ENTRY (maker)."""
     pos_taker = _make_pos(entry_price=50000.0, qty=1.0, bet_amt=50000.0, direction=1)

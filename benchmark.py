@@ -10,13 +10,14 @@ import config
 from data import AsyncExecutor
 from features import add_features
 from labels import add_trend_aligned_labels
-from backtest import build_rolling_predictions, backtest_bidirectional_quant
+from backtest import build_rolling_predictions, backtest_bidirectional_quant, remap_model_windows
 from utils import symbol_to_filename
 
 
 async def main():
     exec_ = AsyncExecutor(config.EXCHANGE_ID, config.API_KEY, config.API_SECRET, config.DEFAULT_MARKET_TYPE)
-    btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
+    btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
+                                          since_ms=config.TRAINING_START_MS)
     btc_dvol_df = await exec_.fetch_dvol(currency="BTC", limit=38000)
 
     print(f"{'Symbol':<12} {'Model ROI':>10} {'Buy&Hold':>10} {'Model PF':>9} {'Model WR':>9} {'Model DD':>9} {'B&H MaxDD':>10}")
@@ -27,22 +28,20 @@ async def main():
             fname = symbol_to_filename(symbol)
             saved = load(f"{config.MODEL_DIR}/{fname}.joblib")
 
-            df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
+            df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
+                                              since_ms=config.TRAINING_START_MS)
             if df.empty:
                 continue
             funding = await exec_.fetch_funding_rates(symbol, limit=5000)
             oi = await exec_.fetch_open_interest(symbol, timeframe="1h", limit=5000)
-            cross = await exec_.fetch_cross_exchange_ohlcv(
-                symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
-                exchanges=config.CROSS_EXCHANGES
-            )
             htf_dfs = {}
             for tf in config.HTF_TIMEFRAMES:
-                htf_dfs[tf] = await exec_.fetch_ohlcv_full(symbol, tf, limit=35000)
+                htf_dfs[tf] = await exec_.fetch_ohlcv_full(symbol, tf, limit=config.training_limit_for_timeframe(tf),
+                                                             since_ms=config.TRAINING_START_MS)
 
             df_feat, feature_cols = add_features(
                 df, btc_df=btc_df if symbol != "BTC/USDT" else None,
-                funding_df=funding, oi_df=oi, cross_dfs=cross, htf_dfs=htf_dfs,
+                funding_df=funding, oi_df=oi, htf_dfs=htf_dfs,
                 btc_dvol_df=btc_dvol_df,
             )
             ds = add_trend_aligned_labels(
@@ -54,9 +53,12 @@ async def main():
 
             saved_feature_cols = saved.get("feature_cols", feature_cols)
             models_list = saved["models_list"]
-            prob, base_rates = build_rolling_predictions(ds, models_list, saved_feature_cols, embargo=config.H + 1)
+            remapped = remap_model_windows(models_list, ds)
+            if not remapped:
+                continue  # skip symbol if all windows unremappable
+            prob, base_rates = build_rolling_predictions(ds, remapped, saved_feature_cols, embargo=config.H + 1)
 
-            first_cutoff = min(m["cutoff_idx"] for m in models_list)
+            first_cutoff = min(m["cutoff_idx"] for m in remapped)
             test_start = first_cutoff + config.H + 1
             test_ds = ds.iloc[test_start:].reset_index(drop=True)
             test_prob = prob[test_start:]

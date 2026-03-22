@@ -209,3 +209,14 @@ async def test_backfill_deduplicates_overlapping_rows():
     # No duplicate timestamps in returned result
     assert result["timestamp"].is_unique, \
         f"Returned result has {result['timestamp'].duplicated().sum()} duplicate timestamps"
+
+    # Verify new data overwrites stale cache (keep='last')
+    if saved_df is not None:
+        for i in range(5):
+            ts = cache_df["timestamp"].iloc[i]
+            row = saved_df[saved_df["timestamp"] == ts]
+            assert len(row) == 1
+            # Backfill mock returned 99.0 for these overlapping timestamps (line 186)
+            # With keep='last' and concat([cached_df, new_df]), new value wins
+            assert row.iloc[0]["dvol"] == 99.0, \
+                f"Expected corrected value 99.0 at {ts}, got {row.iloc[0]['dvol']}"

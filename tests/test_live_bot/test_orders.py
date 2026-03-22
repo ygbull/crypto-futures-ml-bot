@@ -15,7 +15,7 @@ async def test_execute_exit_none_average_falls_through_to_price():
     execute_exit must use 'price' when 'average' is None."""
     mock_exchange = MagicMock()
     mock_exchange.create_order = AsyncMock(return_value={
-        "average": None, "price": 50.0,
+        "average": None, "price": 50.0, "filled": 0.01,
     })
     mock_exec = MagicMock()
     mock_exec.exchange = mock_exchange
@@ -33,22 +33,25 @@ async def test_execute_exit_none_average_falls_through_to_price():
 
 @pytest.mark.asyncio
 async def test_execute_exit_both_none_returns_none():
-    """BUG-2: When both 'average' and 'price' are None, exit should fail gracefully."""
+    """BUG-2: When both 'average' and 'price' are None and all recovery fails, exit fails gracefully."""
     mock_exchange = MagicMock()
     mock_exchange.create_order = AsyncMock(return_value={
-        "average": None, "price": None,
+        "average": None, "price": None, "filled": 0.01,
     })
+    # No "id" -> fetch_order skipped. Explicit ticker failure.
+    mock_exchange.fetch_ticker = AsyncMock(side_effect=Exception("unavailable"))
     mock_exec = MagicMock()
     mock_exec.exchange = mock_exchange
 
     orig_dry = config.DRY_RUN
     config.DRY_RUN = False
     try:
-        result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
     finally:
         config.DRY_RUN = orig_dry
 
-    assert result is None, "Should return None (failed exit) when no valid price"
+    assert result is None, "Should return None when no valid price and all recovery fails"
 
 
 @pytest.mark.asyncio
@@ -56,7 +59,7 @@ async def test_execute_exit_valid_average_used():
     """BUG-2: Happy path -- valid 'average' should be used directly."""
     mock_exchange = MagicMock()
     mock_exchange.create_order = AsyncMock(return_value={
-        "average": 42000.0, "price": 41999.0,
+        "average": 42000.0, "price": 41999.0, "filled": 0.01,
     })
     mock_exec = MagicMock()
     mock_exec.exchange = mock_exchange
@@ -70,6 +73,138 @@ async def test_execute_exit_valid_average_used():
 
     assert result is not None
     assert result["price"] == 42000.0, "Should use 'average' when it's a valid number"
+
+
+# ── Bug 3 Audit 2026-04-07: Fill Price Recovery ──
+
+@pytest.mark.asyncio
+async def test_execute_exit_zero_fill_price_recovers_via_fetch_order():
+    """Bug 3: Invalid fill price recovered via fetch_order should succeed."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={
+        "id": "order123", "average": 0, "price": 0, "filled": 0.01,
+    })
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "average": 42000.0, "price": 42000.0, "filled": 0.01, "status": "closed",
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig
+
+    assert result is not None, "Bug 3: Should recover via fetch_order"
+    assert result["price"] == 42000.0
+    mock_exchange.fetch_order.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_zero_fill_price_recovers_via_ticker():
+    """Bug 3: fetch_order fails but fetch_ticker succeeds -> use ticker."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={
+        "id": "order123", "average": 0, "price": None, "filled": 0.01,
+    })
+    mock_exchange.fetch_order = AsyncMock(side_effect=Exception("fetch failed"))
+    mock_exchange.fetch_ticker = AsyncMock(return_value={"last": 41500.0})
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig
+
+    assert result is not None, "Bug 3: Should recover via fetch_ticker"
+    assert result["price"] == 41500.0
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_zero_fill_price_all_recovery_fails():
+    """Bug 3: ALL recovery fails -> returns None (graceful degradation)."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={
+        "id": "order123", "average": None, "price": None, "filled": 0.01,
+    })
+    mock_exchange.fetch_order = AsyncMock(side_effect=Exception("fetch failed"))
+    mock_exchange.fetch_ticker = AsyncMock(side_effect=Exception("ticker failed"))
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig
+
+    assert result is None, "Should return None only when ALL recovery fails"
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_zero_fill_price_ticker_recovery_with_no_filled_qty():
+    """Bug 3 regression: ticker recovery with filled=None must still go through
+    filled_qty verification, not blindly close locally."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={
+        "id": "order123", "average": 0, "price": None, "filled": None,
+    })
+    mock_exchange.fetch_order = AsyncMock(side_effect=Exception("fetch failed"))
+    mock_exchange.fetch_ticker = AsyncMock(return_value={"last": 41500.0})
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig
+
+    # Ticker recovered the price, but filled=None triggers filled_qty guard.
+    # fetch_order fails again -> filled_qty unknown -> returns None.
+    assert result is None, (
+        "Ticker price recovery with unknown filled_qty must not bypass fill verification"
+    )
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_fetch_order_recovery_closed_with_no_filled():
+    """Bug 3 regression: fetch_order returns valid price + status=closed but
+    filled=None. Should assume full fill (matching orders.py:223-225 pattern)."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={
+        "id": "order123", "average": 0, "price": None, "filled": None,
+    })
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "average": 42000.0, "price": 42000.0, "filled": None, "status": "closed",
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig
+
+    assert result is not None, (
+        "status=closed proves fill; should succeed even with filled=None"
+    )
+    assert result["price"] == 42000.0
+    assert result["filled"] == 0.01  # qty assumed as full fill
 
 
 # ── Bug Audit 2026-03-28: Exit Fill Verification (Bug 9) ──
@@ -564,6 +699,366 @@ async def test_entry_dry_run_returns_maker_fee():
 
     assert result is not None
     assert result["entry_fee"] == config.FEE_MAKER
+
+
+# ── Bug 7: Orphaned partial fill cleanup tests ──
+
+
+# ── Bug Audit 2026-04-06: CancelledError Safety (Bug 3) ──
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_error_path_notify_cancelled_returns_none():
+    """Bug 3: CancelledError during ERROR-PATH notify() inside execute_exit must not propagate."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={
+        "average": 0, "price": 0, "filled": 0.01,
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock, side_effect=asyncio.CancelledError):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_exception_path_notify_cancelled_returns_none():
+    """Bug 3: CancelledError during EXCEPTION-PATH notify() must not propagate."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(side_effect=ConnectionError("network down"))
+    # Path B needs fetch_positions to show position still open
+    mock_exchange.fetch_positions = AsyncMock(return_value=[
+        {"symbol": "BTC/USDT", "contracts": 0.01, "side": "long"},
+    ])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock, side_effect=asyncio.CancelledError):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is None
+
+
+# ── Bug Audit 2026-04-06: Exit Fill Verification (Bug 3 audit) ──
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_no_order_id_checks_position():
+    """Bug 3 (audit): When create_order throws with no order_id,
+    handler should check exchange position state. If position gone, compute fill."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(side_effect=Exception("timeout reading response"))
+    mock_exchange.fetch_positions = AsyncMock(return_value=[])
+    mock_exchange.fetch_my_trades = AsyncMock(return_value=[
+        {"price": 51000.0, "amount": 0.01, "side": "sell",
+         "timestamp": 1700000000000},
+    ])
+    mock_exchange.milliseconds = MagicMock(return_value=1700000000000 - 1000)
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is not None, \
+        "Position gone on exchange after exception; should return fill, not None"
+    assert result["price"] == 51000.0
+    assert result["filled"] == 0.01
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_no_order_id_position_still_open():
+    """Bug 3: When create_order throws and position still exists on exchange,
+    the order never placed -> return None (safe to retry)."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(side_effect=ConnectionError("refused"))
+    mock_exchange.fetch_positions = AsyncMock(return_value=[
+        {"symbol": "BTC/USDT", "contracts": 0.01, "side": "long"},
+    ])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is None, "Position still on exchange; order never placed; return None"
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_no_order_id_normalizes_symbol():
+    """Bug 3: fetch_positions returns BTC/USDT:USDT; must normalize before comparison."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(side_effect=Exception("timeout"))
+    mock_exchange.fetch_positions = AsyncMock(return_value=[
+        {"symbol": "BTC/USDT:USDT", "contracts": 0.01, "side": "long"},
+    ])
+    mock_exchange.fetch_my_trades = AsyncMock(return_value=[
+        {"price": 51000.0, "amount": 0.01, "side": "sell", "timestamp": 1700000000000},
+    ])
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is None, \
+        "Position still on exchange (BTC/USDT:USDT normalized); should return None"
+    mock_exchange.fetch_my_trades.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_exception_after_order_placed_verifies_fill():
+    """Bug 3 (audit): If exception occurs AFTER create_order returns (order_id known),
+    handler should verify fill state via fetch_order."""
+    mock_exchange = MagicMock()
+
+    class _ExplodingOrder(dict):
+        _call_count = 0
+        def get(self, key, default=None):
+            self._call_count += 1
+            if key == "id":
+                return "exit_xyz"
+            raise RuntimeError(f"ccxt parse error on key {key}")
+
+    mock_exchange.create_order = AsyncMock(return_value=_ExplodingOrder())
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "id": "exit_xyz", "average": 51000.0, "price": 51000.0,
+        "filled": 0.01, "status": "closed",
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is not None, "Order filled (verified via fetch_order); should return fill"
+    assert result["price"] == 51000.0
+    assert result["filled"] == 0.01
+    mock_exchange.fetch_order.assert_called_once_with("exit_xyz", "BTC/USDT")
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_exception_fetch_order_filled_none_closed():
+    """Bug 3: fetch_order returns status=closed but filled=None -> assume full fill."""
+    mock_exchange = MagicMock()
+
+    class _ExplodingOrder(dict):
+        def get(self, key, default=None):
+            if key == "id":
+                return "exit_999"
+            raise RuntimeError("parse error")
+
+    mock_exchange.create_order = AsyncMock(return_value=_ExplodingOrder())
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "id": "exit_999", "average": 52000.0, "price": 52000.0,
+        "filled": None, "status": "closed",
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is not None
+    assert result["price"] == 52000.0
+    assert result["filled"] == 0.01
+
+
+# ── Bug Audit 2026-04-06: filled=None Normalization (Bug 2) ──
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_filled_none_refetch_closed_assumes_full():
+    """Bug 2: filled=None + re-fetch status=closed -> assume full fill."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={
+        "id": "order123",
+        "average": 50000.0,
+        "price": 50000.0,
+        "filled": None,
+    })
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "filled": None, "status": "closed",
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is not None
+    assert result["price"] == 50000.0
+    assert result["filled"] == 0.01  # assumed full fill because status=closed
+    mock_exchange.fetch_order.assert_called_once_with("order123", "BTC/USDT")
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_filled_none_refetch_canceled_returns_none():
+    """Bug 2: filled=None + re-fetch status=canceled -> treat as failed, return None."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={
+        "id": "order789",
+        "average": 50000.0,
+        "filled": None,
+    })
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "filled": None, "status": "canceled",
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    # Non-closed status with filled=None -> must return None (failed), NOT book a fill
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_filled_none_refetch_raises_returns_none():
+    """Bug 2: filled=None + fetch_order raises -> treat as failed, return None."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={
+        "id": "order_err",
+        "average": 50000.0,
+        "filled": None,
+    })
+    mock_exchange.fetch_order = AsyncMock(side_effect=ConnectionError("network down"))
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    # Re-fetch failed -> unverifiable fill -> must return None
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_filled_none_refetch_returns_actual_qty():
+    """Bug 2: filled=None but re-fetch returns actual filled qty."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={
+        "id": "order456",
+        "average": 50000.0,
+        "filled": None,
+    })
+    mock_exchange.fetch_order = AsyncMock(return_value={
+        "filled": 0.005, "status": "closed",
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    assert result is not None
+    assert result["filled"] == 0.005  # actual re-fetched value
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_filled_always_numeric_when_result_returned():
+    """Bug 2 regression: when execute_exit returns a result dict, filled is always numeric."""
+    mock_exchange = MagicMock()
+
+    # Test scenarios where exchange provides a numeric filled value
+    for exchange_filled in [0.0, 0.005, 0.01]:
+        mock_exchange.create_order = AsyncMock(return_value={
+            "average": 50000.0, "filled": exchange_filled,
+        })
+        mock_exec = MagicMock()
+        mock_exec.exchange = mock_exchange
+
+        orig_dry = config.DRY_RUN
+        config.DRY_RUN = False
+        try:
+            with patch("live.orders.notify", new_callable=AsyncMock):
+                result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+        finally:
+            config.DRY_RUN = orig_dry
+
+        assert result is not None
+        assert isinstance(result["filled"], (int, float)), \
+            f"filled must be numeric, got {type(result['filled'])} for exchange_filled={exchange_filled}"
+
+
+@pytest.mark.asyncio
+async def test_execute_exit_filled_none_no_order_id_returns_none():
+    """Bug 2 regression: filled=None with no order id -> unverifiable -> return None."""
+    mock_exchange = MagicMock()
+    mock_exchange.create_order = AsyncMock(return_value={
+        "average": 50000.0, "filled": None,  # no "id" key
+    })
+    mock_exec = MagicMock()
+    mock_exec.exchange = mock_exchange
+
+    orig_dry = config.DRY_RUN
+    config.DRY_RUN = False
+    try:
+        with patch("live.orders.notify", new_callable=AsyncMock):
+            result = await live_bot.execute_exit("BTC/USDT", 1, 0.01, mock_exec)
+    finally:
+        config.DRY_RUN = orig_dry
+
+    # No order_id means we can't verify fill -> must return None (fail-closed)
+    assert result is None
 
 
 # ── Bug 7: Orphaned partial fill cleanup tests ──

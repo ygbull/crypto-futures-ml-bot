@@ -125,6 +125,43 @@ def test_feature_selection_safe_end_boundary():
     )
 
 
+def test_feature_selection_no_overlap_with_rolling_val():
+    """Feature selection validation must NOT overlap with any rolling training
+    validation window. First rolling val starts at MIN_TRAIN_BARS."""
+    from unittest.mock import patch
+
+    np.random.seed(42)
+    n = 35000
+    X = pd.DataFrame({f"f{i}": np.random.randn(n) for i in range(20)})
+    y = pd.Series(np.random.randint(0, 2, n))
+    feature_cols = list(X.columns)
+
+    captured_max_eval_idx = []
+    _real_train = None
+
+    def capturing_train(mtype, X_train, y_train, X_val, y_val):
+        captured_max_eval_idx.append(
+            X_val.index.max() if hasattr(X_val, "index") else len(X_val) - 1
+        )
+        return _real_train(mtype, X_train, y_train, X_val, y_val)
+
+    import training.core as tc
+    _real_train = tc.ensemble_train
+    with patch.object(tc, "ensemble_train", side_effect=capturing_train):
+        select_features(X, y, feature_cols)
+
+    max_eval_idx = max(captured_max_eval_idx)
+    # First rolling validation window starts at MIN_TRAIN_BARS.
+    # Feature selection eval must end before MIN_TRAIN_BARS - H - 1
+    # to avoid overlap (accounting for H+1 purge gap).
+    first_rolling_val_start = config.MIN_TRAIN_BARS
+    assert max_eval_idx < first_rolling_val_start - config.H - 1, (
+        f"Feature selection eval reaches index {max_eval_idx}, "
+        f"first rolling val starts at {first_rolling_val_start}, "
+        f"sel_val_end must be < {first_rolling_val_start - config.H - 1}"
+    )
+
+
 # ── Cooldown timing ──
 
 def test_cooldown_uses_time_not_polls():

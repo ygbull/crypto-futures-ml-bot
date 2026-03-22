@@ -154,7 +154,6 @@ def test_feature_mismatch_removes_model():
     assert "catboost" in md["models"]
 
 
-@pytest.mark.xfail(reason="calibrator selected pre-pruning, see infra.py:146 vs :192")
 def test_feature_pruning_invalidates_calibrator():
     """3 models loaded with full-ensemble calibrator, pruning removes 2.
 
@@ -185,6 +184,55 @@ def test_feature_pruning_invalidates_calibrator():
     # the catboost subset calibrator, not the full-ensemble one.
     assert md["calibrator"] is not full_cal, \
         "Full-ensemble calibrator used after pruning reduced active models"
+
+
+def test_calibrator_reselected_after_pruning_to_subset():
+    """After pruning leaves only catboost, calibrator IS the catboost subset calibrator."""
+    feature_cols = [f"feat_{i}" for i in range(30)]
+    good_model = _mock_model(30)
+    bad_model = _mock_model(50)
+    models = {"xgb": bad_model, "lgbm": bad_model, "catboost": good_model}
+    full_cal = MagicMock(name="full_ensemble_calibrator")
+    subset_cal = MagicMock(name="catboost_only_calibrator")
+    saved = _make_saved_dict(
+        feature_cols=feature_cols, models=models,
+        calibrator=full_cal,
+        subset_calibrators={"catboost": subset_cal},
+    )
+    with patch.object(config, "SYMBOLS", ["SOL/USDT"]), \
+         patch.object(config, "PREDICT_MODELS", ["xgb", "lgbm", "catboost"]), \
+         patch("live.infra.load", return_value=saved), \
+         patch("os.path.isfile", return_value=True):
+        from live.infra import load_models
+        result = load_models()
+
+    md = result["SOL/USDT"]
+    assert md["calibrator"] is subset_cal, \
+        "After pruning to catboost only, should use catboost subset calibrator"
+
+
+def test_calibrator_none_when_no_subset_after_pruning():
+    """Pruning leaves one model type but no subset calibrator → calibrator = None."""
+    feature_cols = [f"feat_{i}" for i in range(30)]
+    good_model = _mock_model(30)
+    bad_model = _mock_model(50)
+    models = {"xgb": bad_model, "lgbm": bad_model, "catboost": good_model}
+    full_cal = MagicMock(name="full_ensemble_calibrator")
+    saved = _make_saved_dict(
+        feature_cols=feature_cols, models=models,
+        calibrator=full_cal,
+        subset_calibrators={},  # no subset calibrator for catboost
+    )
+    with patch.object(config, "SYMBOLS", ["SOL/USDT"]), \
+         patch.object(config, "PREDICT_MODELS", ["xgb", "lgbm", "catboost"]), \
+         patch("live.infra.load", return_value=saved), \
+         patch("os.path.isfile", return_value=True):
+        from live.infra import load_models
+        result = load_models()
+
+    md = result["SOL/USDT"]
+    assert md["calibrator"] is None, \
+        "No subset calibrator available after pruning, should be None"
 
 
 def test_all_models_invalid_with_fallback_model_kept():

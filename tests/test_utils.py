@@ -117,8 +117,8 @@ def test_all_async_methods_no_sync_cache_calls():
     # All methods that use caching
     cached_methods = [
         "fetch_ohlcv_full", "fetch_funding_rates", "fetch_open_interest",
-        "fetch_taker_volume", "fetch_long_short_ratio", "fetch_liquidation_bars",
-        "fetch_cross_exchange_ohlcv", "fetch_dvol", "fetch_macro_data",
+        "fetch_taker_volume", "fetch_liquidation_bars",
+        "fetch_dvol", "fetch_macro_data",
         "fetch_fear_greed", "fetch_defi_tvl", "fetch_blockchain_info",
     ]
 

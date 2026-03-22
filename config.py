@@ -1,4 +1,7 @@
 import os
+from datetime import datetime, timezone
+from math import ceil
+
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -23,9 +26,6 @@ TIMEFRAME = "15m"
 _BARS_PER_HOUR = {"1h": 1, "15m": 4, "5m": 12, "30m": 2}
 BAR_MULT = _BARS_PER_HOUR[TIMEFRAME]  # multiply all hour-based windows by this
 BAR_MINUTES = {"15m": 15, "5m": 5, "1h": 60, "30m": 30}[TIMEFRAME]
-
-# Cross-exchange (public endpoints, no API keys needed)
-CROSS_EXCHANGES = ["okx", "bybit"]
 
 # Higher-timeframe context
 HTF_TIMEFRAMES = ["1h", "4h"]
@@ -54,7 +54,25 @@ FEE_EXIT = FEE_TAKER    # all exits use market orders
 SLIPPAGE_ALPHA = 0.05
 
 # ===== Training =====
-TRAINING_DATA_LIMIT = 35000 * BAR_MULT  # same calendar coverage (~4 years)
+TRAINING_START_DATE = "2022-01-01"
+_TRAINING_START_DT = datetime(2022, 1, 1, tzinfo=timezone.utc)
+TRAINING_START_MS = int(_TRAINING_START_DT.timestamp() * 1000)
+
+if _TRAINING_START_DT >= datetime.now(timezone.utc):
+    raise ValueError(f"TRAINING_START_DATE {TRAINING_START_DATE} is in the future")
+
+_bars_needed = ceil((datetime.now(timezone.utc) - _TRAINING_START_DT).total_seconds() / (BAR_MINUTES * 60))
+TRAINING_DATA_LIMIT = _bars_needed + ceil(1440 / BAR_MINUTES) * 4  # +4 day buffer
+
+
+def training_limit_for_timeframe(tf):
+    """Compute bar limit from TRAINING_START_DATE for any timeframe."""
+    _TF_MINUTES = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440}
+    minutes = _TF_MINUTES[tf]
+    bars = ceil((datetime.now(timezone.utc) - _TRAINING_START_DT).total_seconds() / (minutes * 60))
+    return bars + ceil(1440 / minutes) * 4  # +4 day buffer scaled to timeframe
+
+
 MIN_TRAIN_ROWS = 2000 * BAR_MULT
 
 TRAIN_FRAC = 0.70
@@ -133,7 +151,10 @@ TAU_EDGE = 0.05
 # TAU_IN, TAU_OUT, NO_TRADE_LO, NO_TRADE_HI: superseded by dynamic
 # thresholds computed as base_rate +/- offsets in backtest/live code.
 
-MIN_ADX = 18.0
+# ADX gate disabled (default 0): ablation showed adx14 model feature handles
+# regime filtering; low-ADX trades have best win rate (64.5%) and PF (1.92).
+# Override via env MIN_ADX=10 to re-enable if live monitoring shows degradation.
+MIN_ADX = float(os.getenv("MIN_ADX", "0"))
 USE_EMA_FILTER = True
 
 TIME_LIMIT_EARLY = 10 * BAR_MULT
@@ -192,8 +213,10 @@ def get_bucket(symbol):
     return "other"
 
 # ===== Live-only =====
-LIVE_SIZING_MODE = os.getenv("SIZING_MODE", "fractional")  # "fractional", "kelly", or "fixed"
+LIVE_SIZING_MODE = os.getenv("SIZING_MODE", "fractional")  # "fractional", "kelly", "compounding", or "fixed"
 FRAC_PER_TRADE = float(os.getenv("FRAC_PER_TRADE", "0.02"))  # % of equity per trade (fractional mode)
+EQUITY_PER_TRADE = 0.08          # base fraction for compounding mode (8%)
+MAX_EQUITY_PER_TRADE = 0.15      # cap for compounding mode (15%)
 # Live OHLCV fetch limit: must cover longest non-excluded feature window
 # dxy_roc = pct_change(96 * BAR_MULT * 5) = 1920 bars, need 1921 + warmup margin
 LIVE_OHLCV_LIMIT = 2500

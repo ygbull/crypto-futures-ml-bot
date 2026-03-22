@@ -41,25 +41,19 @@ async def fetch_symbol_data(exec_, symbol, btc_df):
         ohlcv = btc_df
     else:
         ohlcv = await _safe_fetch(
-            exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT),
+            exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
+                                   since_ms=config.TRAINING_START_MS),
             f"{symbol} OHLCV", timeout=FETCH_TIMEOUT_OHLCV,
         )
 
-    funding, oi, cross, taker_vol, ls_ratio, dvol, liq = await asyncio.gather(
+    funding, oi, taker_vol, dvol, liq = await asyncio.gather(
         _safe_fetch(exec_.fetch_funding_rates(symbol, limit=5000), f"{symbol} funding"),
         _safe_fetch(exec_.fetch_open_interest(symbol, timeframe="1h", limit=5000), f"{symbol} OI"),
         _safe_fetch(
-            exec_.fetch_cross_exchange_ohlcv(
-                symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
-                exchanges=config.CROSS_EXCHANGES,
-            ),
-            f"{symbol} cross", fallback={},
-        ),
-        _safe_fetch(
-            exec_.fetch_taker_volume(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT),
+            exec_.fetch_taker_volume(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
+                                     since_ms=config.TRAINING_START_MS),
             f"{symbol} taker_vol",
         ),
-        _safe_fetch(exec_.fetch_long_short_ratio(symbol, limit=5000), f"{symbol} ls_ratio", fallback=pd.DataFrame()),
         _safe_fetch(exec_.fetch_dvol(currency=symbol.split("/")[0], limit=5000), f"{symbol} dvol"),
         _safe_fetch(exec_.fetch_liquidation_bars(symbol), f"{symbol} liquidations"),
     )
@@ -67,14 +61,16 @@ async def fetch_symbol_data(exec_, symbol, btc_df):
     htf_dfs = {}
     for tf in config.HTF_TIMEFRAMES:
         htf_dfs[tf] = await _safe_fetch(
-            exec_.fetch_ohlcv_full(symbol, tf, limit=35000), f"{symbol} HTF {tf}",
+            exec_.fetch_ohlcv_full(symbol, tf, limit=config.training_limit_for_timeframe(tf),
+                                   since_ms=config.TRAINING_START_MS),
+            f"{symbol} HTF {tf}",
             timeout=FETCH_TIMEOUT_OHLCV,
         )
 
     print(f"  ✅ {symbol} data ready", flush=True)
     return {
-        "ohlcv": ohlcv, "funding": funding, "oi": oi, "cross": cross,
-        "taker_vol": taker_vol, "ls_ratio": ls_ratio, "dvol": dvol, "htf": htf_dfs,
+        "ohlcv": ohlcv, "funding": funding, "oi": oi,
+        "taker_vol": taker_vol, "dvol": dvol, "htf": htf_dfs,
         "liq": liq,
     }
 
@@ -120,9 +116,7 @@ def prepare_symbol(symbol, data, btc_df, macro_df,
         btc_df=btc_df if symbol != "BTC/USDT" else None,
         funding_df=data["funding"],
         oi_df=data["oi"],
-        cross_dfs=data["cross"],
         taker_vol_df=data["taker_vol"],
-        ls_ratio_df=data["ls_ratio"],
         htf_dfs=data["htf"],
         dvol_df=data["dvol"],
         macro_df=macro_df,
@@ -234,6 +228,13 @@ def validate_prepared_data():
         age_hours = (now - max_ts).total_seconds() / 3600
         if age_hours > 48:
             errors.append(f"{symbol}: data is {age_hours:.0f}h old (max 48h)")
+        min_ts = pd.to_datetime(ds["timestamp"].min(), utc=True)
+        expected_start = pd.Timestamp(config.TRAINING_START_DATE, tz="UTC")
+        days_late = (min_ts - expected_start).days
+        if days_late > 90:
+            import warnings
+            warnings.warn(f"{symbol}: data starts {days_late}d after TRAINING_START_DATE "
+                          f"({min_ts.date()} vs {config.TRAINING_START_DATE})")
 
     return errors
 
@@ -250,7 +251,8 @@ async def main():
         print("PHASE 1: FETCHING DATA", flush=True)
         print("=" * 60, flush=True)
         btc_df = await _safe_fetch(
-            exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT),
+            exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
+                                   since_ms=config.TRAINING_START_MS),
             "BTC OHLCV", timeout=FETCH_TIMEOUT_OHLCV,
         )
         macro_df = await fetch_macro(exec_)

@@ -196,21 +196,157 @@ async def execute_exit(symbol: str, direction: int, qty: float,
         logger.info("[DRY] Close %s %.6f %s @ %.2f", side.upper(), qty, symbol, price)
         return {"price": price}
 
+    order_id = None  # Track for post-exception verification
+    _t_before = int(exec_.exchange.milliseconds()) if hasattr(exec_.exchange, 'milliseconds') else 0
     try:
         order = await exec_.exchange.create_order(
             symbol, "market", side, qty, params={"reduceOnly": True}
         )
+        order_id = order.get("id")  # Extract early, before processing that might throw
         fill_price = order.get("average") or order.get("price") or 0
         if not fill_price or fill_price <= 0:
-            logger.error("Exit fill price invalid (%s) for %s, treating as failed", fill_price, symbol)
-            await notify(f"ERROR: Exit fill price invalid for {symbol}: {fill_price}")
-            return None
+            logger.warning("Exit fill price invalid (%s) for %s, attempting recovery", fill_price, symbol)
+            # Recovery 1: fetch_order with timeout (avoids blocking exit_lock)
+            _recovered = False
+            if order_id:
+                try:
+                    _fetched = await asyncio.wait_for(
+                        exec_.exchange.fetch_order(order_id, symbol), timeout=5
+                    )
+                    _fp = _fetched.get("average") or _fetched.get("price")
+                    if _fp and _fp > 0:
+                        fill_price = _fp
+                        _recovered = True
+                        logger.warning("Fill price recovered via fetch_order for %s: %.2f", symbol, fill_price)
+                        _fq = _fetched.get("filled")
+                        if _fq is not None:
+                            order["filled"] = _fq
+                        elif _fetched.get("status") == "closed":
+                            # status=closed proves fill; assume full (matches line 223-225 pattern)
+                            order["filled"] = qty
+                            logger.warning("fetch_order status=closed with filled=None for %s, assuming full fill", symbol)
+                except Exception as _e:
+                    logger.warning("fetch_order recovery failed for %s: %s", symbol, _e)
+            # Recovery 2: fetch_ticker (pattern from exception handler Path B)
+            if not _recovered:
+                try:
+                    _ticker = await asyncio.wait_for(
+                        exec_.exchange.fetch_ticker(symbol), timeout=5
+                    )
+                    if _ticker.get("last") and _ticker["last"] > 0:
+                        fill_price = _ticker["last"]
+                        _recovered = True
+                        logger.warning("Fill price recovered via ticker for %s: %.2f", symbol, fill_price)
+                except Exception as _e:
+                    logger.warning("fetch_ticker recovery failed for %s: %s", symbol, _e)
+            if not _recovered:
+                logger.error("Fill price recovery FAILED for %s, all paths exhausted", symbol)
+                try:
+                    await notify(f"CRITICAL: Exit fill price unrecoverable for {symbol}")
+                except asyncio.CancelledError:
+                    pass
+                return None
         filled_qty = order.get("filled")
-        if filled_qty is not None and filled_qty < qty * 0.99:
+        if filled_qty is None:
+            # Re-fetch order to verify actual fill status before assuming full fill
+            if order_id:
+                try:
+                    fetched = await asyncio.wait_for(
+                        exec_.exchange.fetch_order(order_id, symbol), timeout=5
+                    )
+                    filled_qty = fetched.get("filled")
+                    fetched_status = fetched.get("status", "")
+                    if filled_qty is None:
+                        if fetched_status == "closed":
+                            logger.warning("Exit order %s for %s: status=closed but filled=None, assuming full fill", order_id, symbol)
+                            filled_qty = qty
+                        else:
+                            logger.error("Exit order %s for %s: status=%s with filled=None, treating as failed", order_id, symbol, fetched_status)
+                            return None
+                except Exception as fetch_err:
+                    logger.warning("Re-fetch order %s for %s failed: %s", order_id, symbol, fetch_err)
+            if filled_qty is None:
+                logger.error("Exit order for %s: filled unknown and unverifiable, treating as failed", symbol)
+                return None
+        if filled_qty < qty * 0.99:
             logger.warning("Partial exit fill for %s: requested %.6f, filled %.6f", symbol, qty, filled_qty)
         logger.info("[LIVE] Close %s %.6f %s @ %.2f", side.upper(), qty, symbol, fill_price)
         return {"price": fill_price, "filled": filled_qty}
     except Exception as e:
         logger.error("Exit failed for %s: %s", symbol, e)
-        await notify(f"ERROR: Exit failed for {symbol}: {e}")
+        # --- Path A: order_id known (create_order returned, later processing threw) ---
+        if order_id:
+            try:
+                fetched = await asyncio.wait_for(
+                    exec_.exchange.fetch_order(order_id, symbol), timeout=5
+                )
+                fp = fetched.get("average") or fetched.get("price")
+                fq = fetched.get("filled")
+                if fp and fp > 0 and fq and fq > 0:
+                    logger.warning("Exit order %s for %s filled despite exception: %.6f @ %.2f",
+                                   order_id, symbol, fq, fp)
+                    return {"price": fp, "filled": fq}
+                # filled=None but status=closed -> assume full fill (matches normal path)
+                if fq is None and fetched.get("status") == "closed" and fp and fp > 0:
+                    logger.warning("Exit order %s for %s: status=closed, filled=None, assuming full fill", order_id, symbol)
+                    return {"price": fp, "filled": qty}
+            except Exception as fetch_err:
+                logger.critical("EXIT ORDER %s for %s: unverifiable after exception: %s",
+                                order_id, symbol, fetch_err)
+                try:
+                    await notify(f"CRITICAL: Exit order {order_id} for {symbol} unverifiable")
+                except asyncio.CancelledError:
+                    pass
+        else:
+            # --- Path B: no order_id (create_order itself threw, e.g. response timeout) ---
+            # Check if position still exists on exchange. If gone, exit filled.
+            try:
+                positions = await asyncio.wait_for(
+                    exec_.exchange.fetch_positions([symbol]), timeout=5
+                )
+                # Normalize symbol (strip :USDT suffix, same as _check_adl_ghost)
+                has_pos = False
+                for p in positions:
+                    contracts = abs(float(p.get("contracts") or 0))
+                    sym = p.get("symbol", "")
+                    if ":" in sym:
+                        sym = sym.split(":")[0]
+                    if sym == symbol and contracts >= qty * 0.01:
+                        has_pos = True
+                        break
+                if not has_pos:
+                    # Position gone -> exit filled despite exception
+                    logger.warning("Exit for %s: no order_id but position gone, inferring fill", symbol)
+                    try:
+                        trades = await asyncio.wait_for(
+                            exec_.exchange.fetch_my_trades(symbol, limit=10), timeout=5
+                        )
+                        matching = [
+                            t for t in trades
+                            if t.get("side") == side
+                            and abs(float(t.get("amount", 0)) - qty) / max(qty, 1e-9) < 0.5
+                            and int(t.get("timestamp", 0)) >= _t_before - 5000
+                        ]
+                        if matching:
+                            last_trade = matching[-1]
+                            fp = float(last_trade.get("price", 0))
+                            fq = float(last_trade.get("amount", qty))
+                            if fp > 0:
+                                return {"price": fp, "filled": fq}
+                    except Exception:
+                        pass
+                    # Fallback: use fetch_ticker (with timeout)
+                    try:
+                        ticker = await asyncio.wait_for(
+                            exec_.exchange.fetch_ticker(symbol), timeout=5
+                        )
+                        return {"price": ticker["last"], "filled": qty}
+                    except Exception:
+                        pass
+            except Exception as pos_err:
+                logger.warning("Position check failed for %s after exit exception: %s", symbol, pos_err)
+        try:
+            await notify(f"ERROR: Exit failed for {symbol}: {e}")
+        except asyncio.CancelledError:
+            pass
         return None

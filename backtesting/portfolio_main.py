@@ -1,12 +1,14 @@
 """Portfolio backtest CLI: load data, run all sizing modes, print reports."""
+import concurrent.futures
 import json
+import multiprocessing as mp
 import os
 import numpy as np
 import pandas as pd
 from joblib import load
 
 import config
-from backtest import build_rolling_predictions
+from backtest import build_rolling_predictions, remap_model_windows
 from utils import symbol_to_filename
 from backtesting.candidates import precompute_candidates
 from backtesting.portfolio import (
@@ -17,6 +19,15 @@ from backtesting.portfolio import (
 
 
 RECENT_WINDOW_DAYS = int(os.environ.get("RECENT_DAYS", 35))
+
+# --- Fork-based parallel portfolio simulation ---
+# Global set before fork so children inherit via copy-on-write (no serialization)
+_ALL_CANDIDATES = None
+
+
+def _run_portfolio_mode(sizing):
+    """Worker for parallel portfolio backtest (reads fork-inherited global)."""
+    return run_portfolio_backtest(_ALL_CANDIDATES, 1000.0, sizing)
 
 
 def _print_recent_window(tdf, result, days=RECENT_WINDOW_DAYS):
@@ -174,72 +185,110 @@ def _print_result_block(result, label, sizing_desc):
         print(f"  Mark-to-Mkt DD:{result['mtm_dd']*100:.1f}%  (intraday worst)")
 
 
+def _process_symbol(symbol):
+    """Process one symbol: load data/model, build predictions, generate candidates.
+    Designed for parallel execution via ProcessPoolExecutor."""
+    fname = symbol_to_filename(symbol)
+    parquet_path = f"{config.PREPARED_DIR}/{fname}.parquet"
+    meta_path = f"{config.PREPARED_DIR}/{fname}_meta.json"
+    model_path = f"{config.MODEL_DIR}/{fname}.joblib"
+
+    try:
+        ds = pd.read_parquet(parquet_path)
+        with open(meta_path) as f:
+            meta = json.load(f)
+    except FileNotFoundError:
+        return symbol, [], None
+
+    saved = load(model_path)
+    saved_feature_cols = saved.get("feature_cols", meta["feature_cols"])
+    models_list = saved["models_list"]
+    remapped = remap_model_windows(models_list, ds)
+    if not remapped:
+        return symbol, [], None  # skip symbol if all windows unremappable
+    prob, base_rates = build_rolling_predictions(
+        ds, remapped, saved_feature_cols, embargo=config.H + 1
+    )
+
+    first_cutoff = min(m["cutoff_idx"] for m in remapped)
+    test_start = first_cutoff + config.H + 1
+
+    # BTC data for regime classification (each worker loads independently)
+    if symbol == "BTC/USDT":
+        btc_ds = ds
+    else:
+        _btc_parquet = f"{config.PREPARED_DIR}/{symbol_to_filename('BTC/USDT')}.parquet"
+        btc_ds = pd.read_parquet(_btc_parquet) if os.path.exists(_btc_parquet) else None
+
+    candidates = precompute_candidates(
+        symbol, ds, prob, base_rates, test_start, btc_ds=btc_ds,
+    )
+
+    return symbol, candidates, test_start
+
+
 def main():
     PREPARED_DIR = config.PREPARED_DIR
 
     all_candidates = []
     bh_info = {}  # symbol -> (ds, test_start) for B&H comparison
 
-    # Load BTC data for regime classification even if BTC not in SYMBOLS
-    btc_ds_global = None
-    _btc_fname = symbol_to_filename("BTC/USDT")
-    _btc_parquet = f"{PREPARED_DIR}/{_btc_fname}.parquet"
-    if os.path.exists(_btc_parquet):
-        btc_ds_global = pd.read_parquet(_btc_parquet)
-    if btc_ds_global is None or btc_ds_global.empty:
+    # Check BTC data exists (workers load it independently for regime classification)
+    _btc_parquet = f"{PREPARED_DIR}/{symbol_to_filename('BTC/USDT')}.parquet"
+    if not os.path.exists(_btc_parquet):
         print("  \u26a0\ufe0f WARNING: No BTC prepared data found \u2014 regime breakdown will show 'unknown'."
               " Run prepare.py to generate BTC_USDT.parquet.")
 
+    # --- Parallel candidate generation (per-symbol, embarrassingly parallel) ---
+    n_workers = min(len(config.SYMBOLS), max(1, os.cpu_count() - 1))
+    test_starts = {}
+
+    with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as executor:
+        futures = {executor.submit(_process_symbol, sym): sym for sym in config.SYMBOLS}
+        for future in concurrent.futures.as_completed(futures):
+            sym = futures[future]
+            try:
+                symbol, candidates, test_start = future.result()
+            except Exception as e:
+                print(f"  \u26a0\ufe0f {sym}: failed \u2014 {e}")
+                continue
+            if test_start is None:
+                print(f"  \u26a0\ufe0f {symbol}: no prepared data, skipping")
+                continue
+            all_candidates.extend(candidates)
+            test_starts[symbol] = test_start
+            print(f"  {symbol}: {len(candidates)} candidates (test from bar {test_start})")
+
+    # Reload parquets for B&H comparison (cheap I/O, avoids cross-process serialization)
     for symbol in config.SYMBOLS:
-        fname = symbol_to_filename(symbol)
-        parquet_path = f"{PREPARED_DIR}/{fname}.parquet"
-        meta_path = f"{PREPARED_DIR}/{fname}_meta.json"
-        model_path = f"{config.MODEL_DIR}/{fname}.joblib"
+        if symbol in test_starts:
+            fname = symbol_to_filename(symbol)
+            ds = pd.read_parquet(f"{PREPARED_DIR}/{fname}.parquet")
+            bh_info[symbol] = (ds, test_starts[symbol])
 
-        try:
-            ds = pd.read_parquet(parquet_path)
-            with open(meta_path) as f:
-                meta = json.load(f)
-        except FileNotFoundError:
-            print(f"  \u26a0\ufe0f {symbol}: no prepared data, skipping")
-            continue
-
-        saved = load(model_path)
-        saved_feature_cols = saved.get("feature_cols", meta["feature_cols"])
-        models_list = saved["models_list"]
-        prob, base_rates = build_rolling_predictions(
-            ds, models_list, saved_feature_cols, embargo=config.H + 1
-        )
-
-        first_cutoff = min(m["cutoff_idx"] for m in models_list)
-        test_start = first_cutoff + config.H + 1
-
-        # Override with fresh data if BTC is in SYMBOLS
-        if symbol == "BTC/USDT":
-            btc_ds_global = ds
-
-        candidates = precompute_candidates(
-            symbol, ds, prob, base_rates, test_start,
-            btc_ds=btc_ds_global,
-        )
-        all_candidates.extend(candidates)
-        print(f"  {symbol}: {len(candidates)} candidates (test from bar {test_start})")
-
-        bh_info[symbol] = (ds, test_start)
-
-    # Sort by signal time
-    all_candidates.sort(key=lambda x: x["signal_time"])
+    # Sort by signal time, with SYMBOLS order as tiebreaker for determinism
+    # (parallel candidate generation returns in non-deterministic order)
+    _sym_order = {s: i for i, s in enumerate(config.SYMBOLS)}
+    all_candidates.sort(key=lambda x: (x["signal_time"], _sym_order.get(x["symbol"], 999)))
     print(f"\nTotal candidates: {len(all_candidates)}")
 
-    # --- Run backtest with 4 sizing modes ---
-    result_fixed = run_portfolio_backtest(all_candidates, initial_equity=1000.0,
-                                         sizing="fixed")
-    result_compound = run_portfolio_backtest(all_candidates, initial_equity=1000.0,
-                                            sizing="compounding")
-    result_frac = run_portfolio_backtest(all_candidates, initial_equity=1000.0,
-                                        sizing="fractional")
-    result_kelly = run_portfolio_backtest(all_candidates, initial_equity=1000.0,
-                                         sizing="kelly")
+    # --- Run backtest with 4 sizing modes (parallel via fork, no serialization) ---
+    global _ALL_CANDIDATES
+    _ALL_CANDIDATES = all_candidates
+    sizing_modes = ["fixed", "compounding", "fractional", "kelly"]
+    try:
+        ctx = mp.get_context("fork")
+        with ctx.Pool(len(sizing_modes)) as pool:
+            results = pool.map(_run_portfolio_mode, sizing_modes)
+        result_fixed, result_compound, result_frac, result_kelly = results
+    except Exception:
+        # Fallback to sequential if fork unavailable (e.g. Windows)
+        result_fixed = run_portfolio_backtest(all_candidates, 1000.0, "fixed")
+        result_compound = run_portfolio_backtest(all_candidates, 1000.0, "compounding")
+        result_frac = run_portfolio_backtest(all_candidates, 1000.0, "fractional")
+        result_kelly = run_portfolio_backtest(all_candidates, 1000.0, "kelly")
+    finally:
+        _ALL_CANDIDATES = None  # free reference
 
     # Use fractional as the primary result for breakdowns (most honest)
     result = result_frac

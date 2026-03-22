@@ -26,6 +26,7 @@ def test_validate_catches_missing_parquets(tmp_path):
     with patch("prepare.PREPARED_DIR", str(tmp_path)), \
          patch("prepare.config") as mock_config:
         mock_config.SYMBOLS = ["TEST/USDT"]
+        mock_config.TRAINING_START_DATE = "2020-01-01"
         errors = validate_prepared_data()
 
     assert any("parquet missing" in e for e in errors)
@@ -41,6 +42,7 @@ def test_validate_catches_missing_meta(tmp_path):
     with patch("prepare.PREPARED_DIR", str(tmp_path)), \
          patch("prepare.config") as mock_config:
         mock_config.SYMBOLS = ["TEST/USDT"]
+        mock_config.TRAINING_START_DATE = "2020-01-01"
         errors = validate_prepared_data()
 
     assert any("meta missing" in e for e in errors)
@@ -56,6 +58,7 @@ def test_validate_catches_stale_data(tmp_path):
     with patch("prepare.PREPARED_DIR", str(tmp_path)), \
          patch("prepare.config") as mock_config:
         mock_config.SYMBOLS = ["TEST/USDT"]
+        mock_config.TRAINING_START_DATE = "2020-01-01"
         errors = validate_prepared_data()
 
     assert any("old" in e for e in errors)
@@ -71,6 +74,7 @@ def test_validate_catches_low_row_count(tmp_path):
     with patch("prepare.PREPARED_DIR", str(tmp_path)), \
          patch("prepare.config") as mock_config:
         mock_config.SYMBOLS = ["TEST/USDT"]
+        mock_config.TRAINING_START_DATE = "2020-01-01"
         errors = validate_prepared_data()
 
     assert any("rows" in e for e in errors)
@@ -87,6 +91,7 @@ def test_validate_includes_btc(tmp_path):
     with patch("prepare.PREPARED_DIR", str(tmp_path)), \
          patch("prepare.config") as mock_config:
         mock_config.SYMBOLS = ["TEST/USDT"]  # BTC not listed
+        mock_config.TRAINING_START_DATE = "2020-01-01"
         errors = validate_prepared_data()
 
     assert any("BTC" in e for e in errors)
@@ -103,6 +108,32 @@ def test_validate_passes_on_good_data(tmp_path):
     with patch("prepare.PREPARED_DIR", str(tmp_path)), \
          patch("prepare.config") as mock_config:
         mock_config.SYMBOLS = ["TEST/USDT", "BTC/USDT"]
+        mock_config.TRAINING_START_DATE = "2020-01-01"
         errors = validate_prepared_data()
 
     assert errors == []
+
+
+def test_validate_warns_on_late_start(tmp_path):
+    """Data starting >90 days after TRAINING_START_DATE produces a warning, not error."""
+    import warnings
+    from prepare import validate_prepared_data
+
+    # Parquet starts in 2025 — way after 2022-01-01
+    _make_parquet(tmp_path / "TEST_USDT.parquet", n_rows=120_000, hours_old=1)
+    _make_meta(tmp_path / "TEST_USDT_meta.json", "TEST/USDT")
+    _make_parquet(tmp_path / "BTC_USDT.parquet", n_rows=120_000, hours_old=1)
+    _make_meta(tmp_path / "BTC_USDT_meta.json", "BTC/USDT")
+
+    with patch("prepare.PREPARED_DIR", str(tmp_path)), \
+         patch("prepare.config") as mock_config:
+        mock_config.SYMBOLS = ["TEST/USDT", "BTC/USDT"]
+        mock_config.TRAINING_START_DATE = "2022-01-01"
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            errors = validate_prepared_data()
+
+    # Should produce warnings (data starts ~3 years after start date) but no errors
+    assert errors == [], f"Should not error on late start, got: {errors}"
+    late_warnings = [x for x in w if "TRAINING_START_DATE" in str(x.message)]
+    assert len(late_warnings) > 0, "Should warn about late data start"

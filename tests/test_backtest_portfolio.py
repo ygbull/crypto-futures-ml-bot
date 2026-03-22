@@ -86,7 +86,7 @@ def test_prepare_main_prepares_btc_when_not_in_symbols(monkeypatch):
     })
     stub_data = {
         "ohlcv": stub_ohlcv, "funding": pd.DataFrame(), "oi": pd.DataFrame(),
-        "cross": {}, "taker_vol": pd.DataFrame(), "ls_ratio": pd.DataFrame(),
+        "taker_vol": pd.DataFrame(),
         "htf": {}, "dvol": pd.DataFrame(), "liq": pd.DataFrame(),
     }
 
@@ -260,3 +260,58 @@ def test_dynamic_corr_no_matching_pairs_allows_entry():
     active = [{"symbol": "SOL/USDT"}]
     assert _check_dynamic_corr("ADA/USDT", active, corr_df,
                                 pd.Timestamp("2024-01-02"))
+
+
+def test_bar_mtm_non_exit_includes_funding():
+    """Bug 5 (audit): Non-exit bar MTM must include accumulated funding cost.
+    Compares two datasets: one with high funding, one with zero funding."""
+    from backtesting.candidates import precompute_candidates
+
+    n = 200
+    dates = pd.date_range("2025-01-01", periods=n, freq="15min", tz="UTC")
+    close = np.full(n, 100.0)
+
+    def _make_ds(funding_val):
+        return pd.DataFrame({
+            "timestamp": dates,
+            "open": close, "high": close * 1.001, "low": close * 0.999,
+            "close": close, "volume": np.ones(n) * 1e6,
+            "atr14": np.full(n, 5.0),
+            "vol_regime_pct": np.full(n, 0.5),
+            "adx14": np.full(n, 30.0),
+            "ema200": close * 0.95,
+            "funding_rate": np.full(n, funding_val),
+        })
+
+    prob = np.full(n, 0.3)
+    prob[10] = 0.8
+    base_rates = np.full(n, 0.4)
+
+    cands_funded = precompute_candidates(
+        "TEST/USDT", _make_ds(0.001), prob, base_rates, test_start=5)
+    cands_zero = precompute_candidates(
+        "TEST/USDT", _make_ds(0.0), prob, base_rates, test_start=5)
+
+    if not cands_funded or not cands_zero:
+        pytest.skip("No candidate generated (config-dependent)")
+
+    mtm_funded = cands_funded[0]["bar_mtm"]
+    mtm_zero = cands_zero[0]["bar_mtm"]
+    exit_ts = cands_funded[0]["exit_time"]
+
+    common = sorted(set(mtm_funded.keys()) & set(mtm_zero.keys()) - {exit_ts})
+    if len(common) < 2:
+        pytest.skip("Trade too short to compare")
+
+    late = common[-1]
+    assert mtm_funded[late] < mtm_zero[late] - 1e-7, \
+        f"Funded bar_mtm ({mtm_funded[late]:.6f}) should be < zero-funded ({mtm_zero[late]:.6f})"
+
+
+def test_frac_per_trade_not_hardcoded():
+    """Bug 4: portfolio.py must use config.FRAC_PER_TRADE, not a local constant."""
+    import inspect
+    from backtesting import portfolio
+    source = inspect.getsource(portfolio)
+    assert "FRAC_PER_TRADE = 0.02" not in source, \
+        "FRAC_PER_TRADE is hardcoded; should use config.FRAC_PER_TRADE"

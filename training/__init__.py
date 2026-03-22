@@ -9,6 +9,7 @@ from training.core import (
     _check_incremental_compat,
     _try_load_incremental,
     _run_feature_selection,
+    remap_incremental_windows,
     IncrementalIncompatibleError,
     ALT_DATA_FEATURES,
 )

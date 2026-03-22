@@ -151,7 +151,11 @@ async def _watch_one_symbol(symbol, exec_, state, _exit_lock):
                     pos = positions[symbol]
                     trade_id = pos.get("trade_id", "")
                     ws_logger.info("[%s] WS EXIT TRIGGER %s (%s) @ %.2f", trade_id, symbol, reason, exit_price)
-                    result = await execute_exit(symbol, pos["direction"], pos["qty"], exec_)
+                    try:
+                        result = await execute_exit(symbol, pos["direction"], pos["qty"], exec_)
+                    except asyncio.CancelledError:
+                        ws_logger.warning("[%s] CancelledError during WS exit for %s, will reconcile on restart", trade_id, symbol)
+                        result = None
                     if result is None:
                         from metrics import record_exit_failure
                         record_exit_failure()
@@ -293,6 +297,10 @@ async def main():
             if not config.DRY_RUN:
                 try:
                     result = await execute_exit(sym, pos["direction"], pos["qty"], exec_)
+                except asyncio.CancelledError:
+                    logger.warning("  CancelledError closing %s, will retry on restart", sym)
+                    record_exit_failure()
+                    continue
                 except Exception as e:
                     logger.error("  Failed to close %s: %s", sym, e)
                     record_exit_failure()

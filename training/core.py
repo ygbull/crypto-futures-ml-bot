@@ -54,42 +54,96 @@ def _training_config_hash():
         "calibrate": config.CALIBRATE_PROBS,
         "early_stopping": config.EARLY_STOPPING_ROUNDS,
         "ensemble_types": config.ENSEMBLE_TYPES,
+        "max_features_per_model": config.MAX_FEATURES_PER_MODEL,
+        "training_start_date": config.TRAINING_START_DATE,
+        # Label-defining parameters (change invalidates all existing windows)
+        "sl_mult": config.SL_MULT,
+        "tp_mult": config.TP_MULT,
+        "stale_threshold": config.STALE_THRESHOLD,
+        "stale_vol_sensitivity": config.STALE_VOL_SENSITIVITY,
+        "time_limit_early": config.TIME_LIMIT_EARLY,
+        "enable_shorts": config.ENABLE_SHORTS,
+        "use_ema_filter": config.USE_EMA_FILTER,
+        "fee_entry": config.FEE_ENTRY,
+        "fee_exit": config.FEE_EXIT,
+        "slippage_alpha": config.SLIPPAGE_ALPHA,
     }
     if config.MAX_TRAIN_BARS is not None:
         cfg["max_train_bars"] = config.MAX_TRAIN_BARS
     return hashlib.md5(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
 
 
-def _try_load_incremental(model_path, available_cols, current_config_hash):
+def _try_load_incremental(model_path, available_cols, current_config_hash,
+                          current_prepared_start_ts=None):
     """
     Try to load saved model for incremental training.
-    Returns (saved_feature_cols, models_list, None) on success,
-            (None, None, reason) on failure.
+    Returns (saved_feature_cols, models_list, None, trained_at) on success,
+            (None, None, reason, None) on failure.
     """
     if not os.path.isfile(model_path):
-        return None, None, "no existing model"
+        return None, None, "no existing model", None
     try:
         saved = load(model_path)
     except Exception:
-        return None, None, "failed to load model"
+        return None, None, "failed to load model", None
     saved_cols = saved.get("feature_cols", [])
     if not saved_cols:
-        return None, None, "no feature_cols in saved model"
+        return None, None, "no feature_cols in saved model", None
     available_set = set(available_cols)
     missing = [c for c in saved_cols if c not in available_set]
     if missing:
-        return None, None, f"saved feature columns missing from data: {missing}"
+        return None, None, f"saved feature columns missing from data: {missing}", None
     if saved.get("config_hash", "") != current_config_hash:
-        return None, None, "config hash changed"
+        return None, None, "config hash changed", None
+    if current_prepared_start_ts is not None:
+        saved_start_ts = saved.get("prepared_start_ts")
+        if saved_start_ts is not None:
+            saved_ts = pd.Timestamp(saved_start_ts)
+            current_ts = pd.Timestamp(current_prepared_start_ts)
+            if saved_ts.tzinfo is None:
+                saved_ts = saved_ts.tz_localize("UTC")
+            if current_ts.tzinfo is None:
+                current_ts = current_ts.tz_localize("UTC")
+            if saved_ts != current_ts:
+                return None, None, f"prepared_start_ts changed: {saved_ts} -> {current_ts}", None
     if "models_list" not in saved:
-        return None, None, "no models_list in saved model"
-    return saved_cols, saved["models_list"], None
+        return None, None, "no models_list in saved model", None
+    return saved_cols, saved["models_list"], None, saved.get("trained_at")
 
 
-def _check_incremental_compat(model_path, current_feature_cols, current_config_hash):
+def remap_incremental_windows(existing_models_list, ds):
+    """Remap cutoff_ts -> cutoff_idx for shifted data. Drops unremappable windows.
+    Returns (remapped_list, n_dropped). remapped_list may be empty if all stale."""
+    ts_col = ds["timestamp"].values
+    remapped = False
+    valid = []
+    n_dropped = 0
+    for m in existing_models_list:
+        if "cutoff_ts" not in m:
+            valid.append(m)  # legacy window without timestamp, keep as-is
+            continue
+        old_ts = np.datetime64(pd.Timestamp(m["cutoff_ts"]))
+        new_idx = int(np.searchsorted(ts_col, old_ts))
+        if new_idx < len(ts_col) and ts_col[new_idx] == old_ts:
+            if new_idx != m["cutoff_idx"]:
+                remapped = True
+            mc = dict(m)  # shallow copy to protect original (matches backtest.py:25)
+            mc["cutoff_idx"] = new_idx
+            valid.append(mc)
+        else:
+            n_dropped += 1
+            print(f"  Warning: cutoff_ts {m['cutoff_ts']} not found, dropping window")
+    if remapped:
+        print(f"  Incremental: remapped cutoff indices from timestamps")
+    return valid, n_dropped
+
+
+def _check_incremental_compat(model_path, current_feature_cols, current_config_hash,
+                               current_prepared_start_ts=None):
     """Backward-compatible wrapper. Prefer _try_load_incremental()."""
-    _, models_list, reason = _try_load_incremental(
-        model_path, current_feature_cols, current_config_hash)
+    _, models_list, reason, _ = _try_load_incremental(
+        model_path, current_feature_cols, current_config_hash,
+        current_prepared_start_ts=current_prepared_start_ts)
     if reason:
         print(f"  Incremental: {reason}, full train")
     else:
@@ -109,7 +163,7 @@ def select_features(X, y, feature_cols):
     safe_end = first_test - config.H - 1  # H+1 for TIME exit's +1 bar
     sel_train_end = int(safe_end * 0.7)
     sel_val_start = min(sel_train_end + config.H + 1, safe_end)  # purge gap (H+1 for TIME exit)
-    sel_val_end = safe_end
+    sel_val_end = min(safe_end, config.MIN_TRAIN_BARS - config.H - 1)
 
     X_sel = X.iloc[:safe_end]
     y_sel = y.iloc[:safe_end]
@@ -205,7 +259,7 @@ def _safe_fit_calibrator(probs, y_true):
 
 
 def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
-                         existing_models_list=None):
+                         existing_models_list=None, existing_trained_at=None):
     """
     Rolling (expanding window) retraining with ensemble models.
     Each window trains XGBoost + LightGBM + CatBoost, combines via rank averaging.
@@ -221,11 +275,11 @@ def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
     n = len(ds)
     X_np = X.values  # already float from line above
     y_np = y.values
-
-    base_rate = float(y.mean())
-    print(f"  Rows: {n}, base rate: {base_rate:.2%}")
+    ts_values = ds["timestamp"].values  # for cutoff_ts storage
 
     min_train = config.MIN_TRAIN_BARS
+    base_rate = float(y.iloc[:min_train].mean())
+    print(f"  Rows: {n}, base rate: {base_rate:.2%}")
     val_bars = config.VAL_BARS
     retrain_period = config.RETRAIN_PERIOD
 
@@ -243,14 +297,15 @@ def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
         new_points = [c for c in retrain_points if c > max_existing]
         if not new_points:
             print(f"  Incremental: all {len(retrain_points)} windows exist, nothing to train")
-            # Return existing result with updated metadata
+            # Return existing result — preserve original trained_at (no false freshness)
             return {
                 "models_list": existing_models_list,
                 "feature_cols": feature_cols,
                 "config_hash": _training_config_hash(),
                 "base_rate": base_rate,
-                "trained_at": datetime.now(timezone.utc).isoformat(),
+                "trained_at": existing_trained_at or datetime.now(timezone.utc).isoformat(),
                 "model_types": model_types,
+                "prepared_start_ts": str(ds["timestamp"].iloc[0]),
             }
         print(f"  Incremental: {len(existing_cutoffs)} existing + "
               f"{len(new_points)} new windows (of {len(retrain_points)} total)")
@@ -401,6 +456,7 @@ def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
 
         models_list.append({
             "cutoff_idx": cutoff,
+            "cutoff_ts": str(ts_values[cutoff]),  # timestamp anchor for incremental safety
             "models": models_dict,        # {"xgb": model, "lgbm": model, ...}
             "model": models_dict.get("xgb"),  # backward compat
             "calibrator": calibrator,
@@ -428,4 +484,5 @@ def train_symbol_rolling(symbol, ds, feature_cols, n_workers=1,
         "base_rate": base_rate,
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "model_types": model_types,
+        "prepared_start_ts": str(ds["timestamp"].iloc[0]),
     }

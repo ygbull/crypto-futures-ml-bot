@@ -22,6 +22,7 @@ from training.core import (
     _check_incremental_compat,
     _try_load_incremental,
     _run_feature_selection,
+    remap_incremental_windows,
     IncrementalIncompatibleError,
 )
 
@@ -39,8 +40,8 @@ def train_symbol_static(symbol, ds, feature_cols):
     y = ds["y"].astype(int)
     n = len(ds)
 
-    base_rate = float(y.mean())
     train_end = int(n * config.TRAIN_FRAC)
+    base_rate = float(y.iloc[:train_end].mean())
     val_end = train_end + int(n * config.VAL_FRAC)
 
     idx_train_p = purge_and_embargo(np.arange(train_end), val_start=train_end, H=config.H)
@@ -75,21 +76,37 @@ def load_and_train(symbol, n_workers=1, incremental=False, max_windows=None,
     meta_path = f"{PREPARED_DIR}/{fname}_meta.json"
 
     ds = pd.read_parquet(parquet_path)
+    prepared_start_ts = str(ds["timestamp"].iloc[0])
     with open(meta_path) as f:
         meta = json.load(f)
     raw_feature_cols = meta["feature_cols"]
 
     # --- Key: try incremental BEFORE feature selection ---
     existing_models_list = None
+    saved_trained_at = None
     if incremental:
         model_path = f"{config.MODEL_DIR}/{fname}.joblib"
-        saved_feature_cols, existing_models_list, reason = _try_load_incremental(
-            model_path, raw_feature_cols, _training_config_hash()
+        saved_feature_cols, existing_models_list, reason, saved_trained_at = _try_load_incremental(
+            model_path, raw_feature_cols, _training_config_hash(),
+            current_prepared_start_ts=prepared_start_ts,
         )
         if existing_models_list is not None:
             feature_cols = saved_feature_cols
             print(f"  Incremental: reusing {len(feature_cols)} saved features, "
                   f"{len(existing_models_list)} existing windows")
+            # Remap cutoff_ts -> cutoff_idx for shifted data
+            existing_models_list, n_dropped = remap_incremental_windows(
+                existing_models_list, ds
+            )
+            if n_dropped:
+                print(f"  Incremental: dropped {n_dropped} unremappable windows")
+            if not existing_models_list:
+                reason = "all windows stale after timestamp remap"
+                print(f"  Incremental: {reason}")
+                if incremental_strict:
+                    raise IncrementalIncompatibleError(symbol, reason)
+                existing_models_list = None  # fall through to full retrain
+                feature_cols = _run_feature_selection(ds, raw_feature_cols)
         else:
             print(f"  Incremental: {reason}")
             if incremental_strict:
@@ -100,7 +117,8 @@ def load_and_train(symbol, n_workers=1, incremental=False, max_windows=None,
 
     if config.ROLLING_RETRAIN:
         result = train_symbol_rolling(symbol, ds, feature_cols, n_workers=n_workers,
-                                      existing_models_list=existing_models_list)
+                                      existing_models_list=existing_models_list,
+                                      existing_trained_at=saved_trained_at if existing_models_list else None)
     else:
         result = train_symbol_static(symbol, ds, feature_cols)
 
@@ -117,6 +135,7 @@ def load_and_train(symbol, n_workers=1, incremental=False, max_windows=None,
         "base_rate": result.get("base_rate", 0.40),
         "feature_cols": feature_cols,
         "trained_at": result.get("trained_at", datetime.now(timezone.utc).isoformat()),
+        "prepared_start_ts": prepared_start_ts,
     }
     if config.ROLLING_RETRAIN and "models_list" in result:
         train_meta["n_models"] = len(result["models_list"])

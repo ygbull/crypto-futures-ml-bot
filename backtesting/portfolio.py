@@ -19,9 +19,9 @@ from backtesting.candidates import precompute_candidates
 
 # --- Portfolio config ---
 MAX_CONCURRENT = config.MAX_CONCURRENT
-EQUITY_PER_TRADE = 0.08       # 8% of equity per trade
-MAX_EQUITY_PER_TRADE = 0.15   # cap at 15% even with scaling
-FRAC_PER_TRADE = 0.02         # 2% of equity (flat fractional, no edge scaling)
+EQUITY_PER_TRADE = config.EQUITY_PER_TRADE
+MAX_EQUITY_PER_TRADE = config.MAX_EQUITY_PER_TRADE
+FRAC_PER_TRADE = config.FRAC_PER_TRADE  # from env (default 2%, flat fractional)
 
 MAX_PER_BUCKET = config.MAX_PER_BUCKET
 get_bucket = config.get_bucket

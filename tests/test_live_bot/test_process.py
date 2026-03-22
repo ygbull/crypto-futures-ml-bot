@@ -332,9 +332,7 @@ async def test_fetch_symbol_data_drops_incomplete_bar():
     mock_exec.fetch_ohlcv_full = AsyncMock(return_value=df_ohlcv)
     mock_exec.fetch_funding_rates = AsyncMock(return_value=pd.DataFrame())
     mock_exec.fetch_open_interest = AsyncMock(return_value=pd.DataFrame())
-    mock_exec.fetch_cross_exchange_ohlcv = AsyncMock(return_value={})
     mock_exec.fetch_taker_volume = AsyncMock(return_value=pd.DataFrame())
-    mock_exec.fetch_long_short_ratio = AsyncMock(return_value=pd.DataFrame())
     mock_exec.fetch_dvol = AsyncMock(return_value=pd.DataFrame())
     mock_exec.fetch_liquidation_bars = AsyncMock(return_value=pd.DataFrame())
 
@@ -377,9 +375,7 @@ async def test_fetch_symbol_data_keeps_complete_bar():
     mock_exec.fetch_ohlcv_full = AsyncMock(return_value=df_ohlcv)
     mock_exec.fetch_funding_rates = AsyncMock(return_value=pd.DataFrame())
     mock_exec.fetch_open_interest = AsyncMock(return_value=pd.DataFrame())
-    mock_exec.fetch_cross_exchange_ohlcv = AsyncMock(return_value={})
     mock_exec.fetch_taker_volume = AsyncMock(return_value=pd.DataFrame())
-    mock_exec.fetch_long_short_ratio = AsyncMock(return_value=pd.DataFrame())
     mock_exec.fetch_dvol = AsyncMock(return_value=pd.DataFrame())
     mock_exec.fetch_liquidation_bars = AsyncMock(return_value=pd.DataFrame())
 
@@ -436,9 +432,7 @@ async def test_fetch_symbol_data_drops_incomplete_htf_bars():
     ])
     mock_exec.fetch_funding_rates = AsyncMock(return_value=pd.DataFrame())
     mock_exec.fetch_open_interest = AsyncMock(return_value=pd.DataFrame())
-    mock_exec.fetch_cross_exchange_ohlcv = AsyncMock(return_value={})
     mock_exec.fetch_taker_volume = AsyncMock(return_value=pd.DataFrame())
-    mock_exec.fetch_long_short_ratio = AsyncMock(return_value=pd.DataFrame())
     mock_exec.fetch_dvol = AsyncMock(return_value=pd.DataFrame())
     mock_exec.fetch_liquidation_bars = AsyncMock(return_value=pd.DataFrame())
 

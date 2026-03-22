@@ -222,3 +222,109 @@ def test_liquidity_penalty_not_in_portfolio_backtest_only():
             "labels.py and/or backtest.py. This creates a train-test cost model mismatch. "
             "Remove it from backtest_portfolio.py for consistency with the training pipeline."
         )
+
+
+def test_feature_selection_val_bounded_by_min_train_bars():
+    """sel_val_end must be bounded by MIN_TRAIN_BARS to prevent overlap with
+    first rolling validation window."""
+    import inspect
+    import training.core as tc
+    source = inspect.getsource(tc.select_features)
+    assert "MIN_TRAIN_BARS" in source, (
+        "select_features must reference MIN_TRAIN_BARS to bound sel_val_end"
+    )
+
+
+def test_cutoff_ts_stored_in_model_windows():
+    """Each model window must store cutoff_ts alongside cutoff_idx."""
+    import inspect
+    import training.core as tc
+    source = inspect.getsource(tc.train_symbol_rolling)
+    assert '"cutoff_ts"' in source or "'cutoff_ts'" in source, (
+        "train_symbol_rolling must store cutoff_ts in each model window "
+        "to prevent index drift during incremental training"
+    )
+
+
+def test_training_start_date_in_config_hash():
+    """TRAINING_START_DATE must be included in _training_config_hash()."""
+    import inspect
+    import training.core as tc
+    source = inspect.getsource(tc._training_config_hash)
+    assert "TRAINING_START_DATE" in source, (
+        "TRAINING_START_DATE must be in _training_config_hash() — "
+        "changing it shifts the data window without triggering full retrain"
+    )
+    assert "TRAINING_DATA_LIMIT" not in source, (
+        "TRAINING_DATA_LIMIT must NOT be in _training_config_hash() — "
+        "it is now dynamically computed from TRAINING_START_DATE"
+    )
+
+
+def test_all_build_rolling_callers_use_remap():
+    """All callers of build_rolling_predictions must use remap_model_windows
+    before computing first_cutoff."""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    callers = ["backtest.py", "diagnose.py", "benchmark.py"]
+    # portfolio_main.py is in backtesting/
+    callers_with_path = [
+        os.path.join(root, f) for f in callers
+    ] + [os.path.join(root, "backtesting", "portfolio_main.py")]
+
+    for path in callers_with_path:
+        with open(path) as f:
+            content = f.read()
+        if "build_rolling_predictions" in content and "def build_rolling_predictions" not in content:
+            assert "remap_model_windows" in content, (
+                f"{os.path.basename(path)} calls build_rolling_predictions but "
+                f"does not use remap_model_windows"
+            )
+
+
+def test_remap_incremental_windows_does_not_mutate_originals():
+    """Bug 5: remap_incremental_windows must not mutate original model dicts
+    (matches copy-first pattern in backtest.py:25)."""
+    import copy
+    import numpy as np
+    import pandas as pd
+    from training.core import remap_incremental_windows
+
+    timestamps = pd.date_range("2024-01-01", periods=100, freq="15min")
+    ds = pd.DataFrame({"timestamp": timestamps, "close": np.random.randn(100)})
+
+    original_models = [
+        {"cutoff_idx": 25, "cutoff_ts": str(timestamps[20]), "auc_val": 0.6},
+        {"cutoff_idx": 55, "cutoff_ts": str(timestamps[50]), "auc_val": 0.7},
+    ]
+    frozen = copy.deepcopy(original_models)
+
+    remap_incremental_windows(original_models, ds)
+
+    for i, orig in enumerate(original_models):
+        assert orig["cutoff_idx"] == frozen[i]["cutoff_idx"], (
+            f"Bug 5: remap_incremental_windows mutated original[{i}]['cutoff_idx'] "
+            f"from {frozen[i]['cutoff_idx']} to {orig['cutoff_idx']}"
+        )
+
+
+def test_global_base_rate_uses_training_data_only():
+    """Bug 4: top-level base_rate in train_symbol_rolling must use y[:min_train],
+    not full y.mean() which drifts forward data into legacy/fallback paths."""
+    import ast, inspect
+    import training.core as tc
+
+    source = inspect.getsource(tc.train_symbol_rolling)
+    tree = ast.parse(source)
+
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "base_rate"):
+            segment = ast.get_source_segment(source, node)
+            if segment and "y.mean()" in segment:
+                pytest.fail(
+                    "Bug 4: base_rate = float(y.mean()) uses ALL data. "
+                    "Must slice to training data only."
+                )
+            break

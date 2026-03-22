@@ -91,6 +91,11 @@ async def process_symbol(symbol: str, exec_, state: dict,
                     if not config.DRY_RUN:
                         try:
                             result = await execute_exit(symbol, pos["direction"], pos["qty"], exec_)
+                        except asyncio.CancelledError:
+                            logger.warning("CancelledError during MAX_HOLD exit for %s, will reconcile on restart", symbol)
+                            record_exit_failure()
+                            _pending_notify = f"MAX_HOLD CANCELLED: {symbol}"
+                            _mh_return = _result("retry_exit", symbol, reason="max_hold_cancelled")
                         except Exception as e:
                             logger.error("Max-hold close failed %s: %s", symbol, e)
                             record_exit_failure()
@@ -200,8 +205,15 @@ async def process_symbol(symbol: str, exec_, state: dict,
                     return _result("skip", symbol, reason="ws_closed")
                 pos = positions[symbol]  # re-read under lock
 
-                result = await execute_exit(symbol, pos["direction"], pos["qty"], exec_)
-                if result is None:
+                try:
+                    result = await execute_exit(symbol, pos["direction"], pos["qty"], exec_)
+                except asyncio.CancelledError:
+                    logger.warning("CancelledError during polling exit for %s, will reconcile on restart", symbol)
+                    result = None
+                    _poll_return = _result("retry_exit", symbol, reason="exit_cancelled")
+                if _poll_return is not None:
+                    pass  # CancelledError already handled above
+                elif result is None:
                     record_exit_failure()
                     pos["_exit_failures"] = pos.get("_exit_failures", 0) + 1
                     if pos["_exit_failures"] >= 3:
@@ -405,6 +417,10 @@ async def process_symbol(symbol: str, exec_, state: dict,
         recent_rets = state.get("recent_trade_returns", [])
         kelly_frac = compute_kelly_fraction(recent_rets)
         bet_amt = mtm_eq * kelly_frac
+    elif sizing_mode == "compounding":
+        raw_frac = config.EQUITY_PER_TRADE * edge * config.POSITION_SIZE_SCALE
+        frac = max(0.01, min(raw_frac, config.MAX_EQUITY_PER_TRADE))
+        bet_amt = mtm_eq * frac
     elif sizing_mode == "fractional":
         bet_amt = mtm_eq * config.FRAC_PER_TRADE
     else:  # "fixed"

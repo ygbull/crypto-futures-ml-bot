@@ -13,9 +13,7 @@ def add_features(
         btc_df: Optional[pd.DataFrame] = None,
         funding_df: Optional[pd.DataFrame] = None,
         oi_df: Optional[pd.DataFrame] = None,
-        cross_dfs: Optional[Dict[str, pd.DataFrame]] = None,
         taker_vol_df: Optional[pd.DataFrame] = None,
-        ls_ratio_df: Optional[pd.DataFrame] = None,
         htf_dfs: Optional[Dict[str, pd.DataFrame]] = None,
         btc_enriched: Optional[pd.DataFrame] = None,
         dvol_df: Optional[pd.DataFrame] = None,
@@ -230,24 +228,6 @@ def add_features(
         feature_cols += ["taker_buy_ratio", "taker_buy_ratio_z"]
 
     # ──────────────────────────────────────────────────────
-    # LONG/SHORT RATIO FEATURES
-    # ──────────────────────────────────────────────────────
-    if ls_ratio_df is not None and not ls_ratio_df.empty:
-        ls = ls_ratio_df[["timestamp", "long_short_ratio"]].copy().sort_values("timestamp")
-        d = pd.merge_asof(d, ls, on="timestamp", direction="backward")
-
-        d["ls_ratio"] = d["long_short_ratio"].fillna(1.0)
-        d["ls_ratio_log"] = np.log(d["ls_ratio"].replace(0, np.nan)).fillna(0.0)
-        # Z-score over ~3 days of 15m bars
-        d["ls_ratio_z"] = _zscore(d["ls_ratio_log"], 288 * M)
-
-        feature_cols += ["ls_ratio", "ls_ratio_log", "ls_ratio_z"]
-    else:
-        d["ls_ratio"] = 1.0
-        d["ls_ratio_log"] = d["ls_ratio_z"] = 0.0
-        feature_cols += ["ls_ratio", "ls_ratio_log", "ls_ratio_z"]
-
-    # ──────────────────────────────────────────────────────
     # LIQUIDATION FEATURES
     # ──────────────────────────────────────────────────────
     if liq_df is not None and not liq_df.empty:
@@ -286,34 +266,6 @@ def add_features(
         d["large_liq_ratio"] = d["liq_price_div"] = d["liq_accel_z"] = 0.0
         feature_cols += ["liq_imbalance", "liq_volume_z", "liq_intensity",
                          "large_liq_ratio", "liq_price_div", "liq_accel_z"]
-
-    # ──────────────────────────────────────────────────────
-    # CROSS-EXCHANGE SPREAD FEATURES
-    # ──────────────────────────────────────────────────────
-    if cross_dfs:
-        for exch_id, xdf in cross_dfs.items():
-            col_close = f"{exch_id}_close"
-            if xdf is not None and not xdf.empty:
-                xdf_slim = xdf[["timestamp", "close"]].copy().sort_values("timestamp")
-                xdf_slim = xdf_slim.rename(columns={"close": col_close})
-                d = pd.merge_asof(d, xdf_slim, on="timestamp", direction="backward")
-            else:
-                d[col_close] = np.nan
-
-            d[col_close] = d[col_close].fillna(d["close"])  # fallback to Binance price
-            d[f"spread_{exch_id}"] = (d["close"] - d[col_close]) / d["close"]
-
-            d[f"spread_{exch_id}_z"] = _zscore(d[f"spread_{exch_id}"], 96 * M)
-
-            # Spread rate-of-change (1-hour momentum of spread)
-            d[f"spread_{exch_id}_roc"] = d[f"spread_{exch_id}"].diff(4 * M).fillna(0.0)
-
-            feature_cols += [f"spread_{exch_id}", f"spread_{exch_id}_z", f"spread_{exch_id}_roc"]
-    else:
-        # Fill neutral
-        for exch_id in config.CROSS_EXCHANGES:
-            d[f"spread_{exch_id}"] = d[f"spread_{exch_id}_z"] = d[f"spread_{exch_id}_roc"] = 0.0
-            feature_cols += [f"spread_{exch_id}", f"spread_{exch_id}_z", f"spread_{exch_id}_roc"]
 
     # ──────────────────────────────────────────────────────
     # BTC MARKET CONTEXT (for altcoins)

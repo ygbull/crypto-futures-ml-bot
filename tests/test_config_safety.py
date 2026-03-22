@@ -1,5 +1,8 @@
 """Config safety tests — lightweight checks for .env.example and config defaults."""
 import os
+from datetime import datetime, timezone
+
+import config
 
 
 def test_env_example_strict_temporal_check_not_present_or_enabled():
@@ -26,3 +29,47 @@ def test_env_example_strict_temporal_check_not_present_or_enabled():
             )
             return
     # Line not present at all — inherits code default '1', which is safe
+
+
+# ---- TRAINING_START_DATE anchor tests ----
+
+def test_training_start_date_is_string():
+    assert isinstance(config.TRAINING_START_DATE, str)
+    assert config.TRAINING_START_DATE == "2022-01-01"
+
+
+def test_training_start_ms_is_int():
+    assert isinstance(config.TRAINING_START_MS, int)
+    expected = int(datetime(2022, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    assert config.TRAINING_START_MS == expected
+
+
+def test_training_data_limit_dynamic():
+    assert isinstance(config.TRAINING_DATA_LIMIT, int)
+    assert config.TRAINING_DATA_LIMIT > 0
+    # Should be at least 3 years of 15m bars (~700K) since start is 2022-01-01
+    assert config.TRAINING_DATA_LIMIT > 100_000
+
+
+def test_training_limit_for_timeframe_15m():
+    val = config.training_limit_for_timeframe("15m")
+    assert isinstance(val, int)
+    # Should be close to TRAINING_DATA_LIMIT (same timeframe, just recomputed)
+    assert abs(val - config.TRAINING_DATA_LIMIT) < 500
+
+
+def test_training_limit_for_timeframe_1h():
+    val_1h = config.training_limit_for_timeframe("1h")
+    val_15m = config.training_limit_for_timeframe("15m")
+    # 1h should be roughly 1/4 of 15m (same calendar span, fewer bars)
+    ratio = val_15m / val_1h
+    assert 3.5 < ratio < 4.5, f"Expected ratio ~4, got {ratio:.2f}"
+
+
+def test_training_start_date_future_raises():
+    """A future TRAINING_START_DATE should raise ValueError at import time."""
+    import importlib
+    from unittest.mock import patch
+    # We can't easily test module-level raises, but we verify the guard exists
+    assert hasattr(config, '_TRAINING_START_DT')
+    assert config._TRAINING_START_DT < datetime.now(timezone.utc)

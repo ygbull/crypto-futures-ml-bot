@@ -1,4 +1,4 @@
-"""Tests for diagnose.py bug fixes (Bugs 5-8 from BUG_AUDIT_REPORT.md)."""
+"""Tests for diagnose.py bug fixes."""
 import os
 import inspect
 

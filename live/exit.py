@@ -62,7 +62,7 @@ def check_exit(pos: dict, current_high: float, current_low: float,
     # STALE check (vol-scaled: tighter in high-vol, looser in low-vol)
     if np.isnan(vol_regime_pct):
         vol_regime_pct = 0.5
-    if bars_held >= config.TIME_LIMIT_EARLY:
+    if config.TIME_LIMIT_EARLY > 0 and bars_held >= config.TIME_LIMIT_EARLY:
         if direction == 1:
             float_r = (current_close / entry_price) - 1.0
         else:

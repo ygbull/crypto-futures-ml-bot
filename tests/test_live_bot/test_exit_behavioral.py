@@ -73,12 +73,14 @@ async def test_market_order_exception_returns_none():
 
 
 @pytest.mark.asyncio
-async def test_zero_fill_price_returns_none():
-    """Fill price of 0 → treated as invalid, returns None."""
+async def test_zero_fill_price_returns_none_when_recovery_fails():
+    """Fill price of 0 with all recovery paths failing -> returns None."""
     mock_exchange = MagicMock()
     mock_exchange.create_order = AsyncMock(return_value={
-        "average": 0, "price": 0, "filled": 0.01,
+        "id": "order123", "average": 0, "price": 0, "filled": 0.01,
     })
+    mock_exchange.fetch_order = AsyncMock(side_effect=Exception("unavailable"))
+    mock_exchange.fetch_ticker = AsyncMock(side_effect=Exception("unavailable"))
     mock_exec = MagicMock()
     mock_exec.exchange = mock_exchange
 
@@ -90,4 +92,4 @@ async def test_zero_fill_price_returns_none():
     finally:
         config.DRY_RUN = orig
 
-    assert result is None, "Zero fill price should be treated as failed exit"
+    assert result is None, "Zero fill price with failed recovery should return None"

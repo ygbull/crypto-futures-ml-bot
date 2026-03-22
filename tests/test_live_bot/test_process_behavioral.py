@@ -236,16 +236,16 @@ async def test_skip_no_trade_zone():
 
 
 @pytest.mark.asyncio
-async def test_skip_adx_below_min():
-    """ADX < MIN_ADX → skip with reason='ADX'."""
+async def test_skip_adx_nan():
+    """ADX=NaN → skip with reason='ADX' (NaN always blocked, fail-closed)."""
     from live.process import process_symbol
 
     state = _make_state()
     model_data = _make_model_data(base_rate=0.40)
     lock = asyncio.Lock()
 
-    # p=0.60 passes other filters, but adx=10 < 18
-    with _apply_patches(predict_prob=0.60, adx=10.0):
+    # p=0.60 passes other filters, but adx=NaN is always rejected
+    with _apply_patches(predict_prob=0.60, adx=float("nan")):
         result = await process_symbol(SYMBOL, MagicMock(), state, model_data,
                                        MagicMock(), exit_lock=lock)
 

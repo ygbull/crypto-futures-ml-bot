@@ -48,17 +48,12 @@ async def fetch_symbol_data(symbol: str, exec_, btc_df: pd.DataFrame, macro_df: 
         return None
 
     # Concurrent data fetches with per-fetch timeout/fallback
-    funding, oi, cross, taker_vol, ls_ratio, dvol, liq = await asyncio.gather(
+    funding, oi, taker_vol, dvol, liq = await asyncio.gather(
         _live_safe_fetch(exec_.fetch_funding_rates(symbol, limit=200), f"{symbol} funding"),
         _live_safe_fetch(exec_.fetch_open_interest(symbol, timeframe="1h", limit=200), f"{symbol} OI"),
-        _live_safe_fetch(exec_.fetch_cross_exchange_ohlcv(
-            symbol, config.TIMEFRAME, limit=config.LIVE_OHLCV_LIMIT,
-            exchanges=config.CROSS_EXCHANGES
-        ), f"{symbol} cross", fallback={}),
         _live_safe_fetch(exec_.fetch_taker_volume(
             symbol, config.TIMEFRAME, limit=config.LIVE_OHLCV_LIMIT
         ), f"{symbol} taker_vol"),
-        _live_safe_fetch(exec_.fetch_long_short_ratio(symbol, limit=200), f"{symbol} ls_ratio"),
         _live_safe_fetch(exec_.fetch_dvol(currency=symbol.split("/")[0], limit=500), f"{symbol} dvol"),
         _live_safe_fetch(exec_.fetch_liquidation_bars(symbol), f"{symbol} liq"),
     )
@@ -80,8 +75,8 @@ async def fetch_symbol_data(symbol: str, exec_, btc_df: pd.DataFrame, macro_df: 
     btc_enr_input = btc_enriched if symbol != "BTC/USDT" else None
     df_feat, feature_cols = add_features(
         df, btc_df=btc_input, btc_enriched=btc_enr_input,
-        funding_df=funding, oi_df=oi, cross_dfs=cross,
-        taker_vol_df=taker_vol, ls_ratio_df=ls_ratio, htf_dfs=htf_dfs,
+        funding_df=funding, oi_df=oi,
+        taker_vol_df=taker_vol, htf_dfs=htf_dfs,
         dvol_df=dvol, macro_df=macro_df, liq_df=liq,
         btc_dvol_df=btc_dvol_df,
     )

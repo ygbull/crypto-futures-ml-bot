@@ -118,6 +118,32 @@ def log_trade(trade: dict):
 
 
 # ── Model loading ───────────────────────────────────────
+def _select_calibrator(latest_window: dict, active_model_types: set):
+    """Select the appropriate calibrator for the active model subset.
+
+    Must be called AFTER feature-based model pruning to ensure the calibrator
+    matches the final active model set.
+    """
+    all_types = set(latest_window.get("models", {}).keys())
+    calibrator = latest_window.get("calibrator")
+
+    if active_model_types == all_types:
+        return calibrator  # full ensemble, use full calibrator
+
+    subset_cals = latest_window.get("subset_calibrators", {})
+    if len(active_model_types) == 1:
+        single_type = next(iter(active_model_types))
+        if single_type in subset_cals:
+            logger.info("Using %s-specific calibrator (post-validation)", single_type)
+            return subset_cals[single_type]
+        else:
+            logger.warning("No subset calibrator for %s, using uncalibrated (post-validation)", single_type)
+            return None
+    else:
+        logger.warning("No calibrator for subset %s, using uncalibrated (post-validation)", active_model_types)
+        return None
+
+
 def load_models() -> dict:
     """Load the latest rolling ensemble model + calibrator + feature cols for each symbol."""
     from ensemble import apply_calibrator, predict_ensemble_single
@@ -137,28 +163,15 @@ def load_models() -> dict:
             latest = max(saved["models_list"], key=lambda m: m["cutoff_idx"])
 
             # Ensemble models (new format)
+            _is_rolling_ensemble = False
             if "models" in latest and isinstance(latest["models"], dict):
+                _is_rolling_ensemble = True
                 # Filter by PREDICT_MODELS config (e.g., ["lgbm"] on dual-core)
                 models_dict = {k: v for k, v in latest["models"].items()
                                if k in config.PREDICT_MODELS and v is not None}
 
-                # Use subset-specific calibrator if running fewer models than trained
+                # Placeholder calibrator — will be re-selected after feature pruning
                 calibrator = latest.get("calibrator")
-                all_types = set(latest["models"].keys())
-                active_types = set(models_dict.keys())
-                if active_types != all_types:
-                    subset_cals = latest.get("subset_calibrators", {})
-                    if len(active_types) == 1:
-                        single_type = next(iter(active_types))
-                        if single_type in subset_cals:
-                            calibrator = subset_cals[single_type]
-                            logger.info("%s: using %s-specific calibrator", symbol, single_type)
-                        else:
-                            calibrator = None
-                            logger.warning("%s: no subset calibrator for %s, using uncalibrated", symbol, single_type)
-                    else:
-                        calibrator = None
-                        logger.warning("%s: no calibrator for subset %s, using uncalibrated", symbol, active_types)
 
                 model_data[symbol] = {
                     "models": models_dict,
@@ -169,7 +182,7 @@ def load_models() -> dict:
                     "feature_cols": saved.get("feature_cols", []),
                 }
             else:
-                # Old single-model format
+                # Old single-model format (no _is_rolling_ensemble)
                 model_data[symbol] = {
                     "models": {"xgb": latest["model"]} if latest.get("model") else {},
                     "model": latest.get("model"),
@@ -178,6 +191,7 @@ def load_models() -> dict:
                     "feature_cols": saved.get("feature_cols", []),
                 }
         elif "model" in saved:
+            _is_rolling_ensemble = False
             model_data[symbol] = {
                 "models": {"xgb": saved["model"]},
                 "model": saved["model"],
@@ -202,6 +216,12 @@ def load_models() -> dict:
                     bad_models.append(mtype)
         for mtype in bad_models:
             del models_dict[mtype]
+
+        # Re-select calibrator AFTER feature pruning (only for rolling ensemble)
+        if _is_rolling_ensemble and models_dict:
+            model_data[symbol]["calibrator"] = _select_calibrator(
+                latest, set(models_dict.keys())
+            )
 
         if not models_dict and model_data[symbol].get("model") is None:
             logger.error("%s: all models failed validation, skipping", symbol)

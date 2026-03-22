@@ -140,6 +140,52 @@ class TestPortfolioMtmDdScale:
         assert result["n_trades"] >= 1
 
 
+def test_bar_mtm_exit_bar_uses_actual_exit_price():
+    """Bug 6: On the exit bar, bar_mtm should use the actual realized net_r,
+    not close-based unrealized approximation."""
+    from backtesting.candidates import precompute_candidates
+
+    # Need enough bars for config.H + entry + padding
+    n = config.H + 20
+    dates = pd.date_range("2025-01-01", periods=n, freq="15min", tz="UTC")
+
+    # Construct OHLCV where SL fires intrabar and close is far from SL fill
+    ds = pd.DataFrame({
+        "timestamp": dates,
+        "open": [100.0] * n,
+        "high": [105.0] * n,
+        "low": [85.0] * n,     # low=85 triggers SL
+        "close": [104.0] * n,  # close is ABOVE entry -- but SL already fired
+        "atr14": [5.0] * n,
+        "vol_regime_pct": [0.5] * n,
+        "adx14": [30.0] * n,
+        "ema200": [100.0] * n,
+        "funding_rate": [0.0001] * n,
+    })
+
+    test_start = 2
+    prob = np.full(n, 0.6)
+    base_rates = np.full(n, 0.4)
+
+    candidates = precompute_candidates("TEST/USDT", ds, prob, base_rates, test_start)
+
+    assert len(candidates) > 0, "Test dataset must produce at least one candidate"
+    cand = candidates[0]
+
+    exit_time = cand["exit_time"]
+    assert exit_time in cand["bar_mtm"], "Exit bar must be in bar_mtm dict"
+    exit_bar_mtm = cand["bar_mtm"][exit_time]
+
+    # The key assertion: exit bar MTM should equal net_r (actual P&L), not close-based
+    assert abs(exit_bar_mtm - cand["net_r"]) < 1e-10, \
+        f"Exit bar MTM ({exit_bar_mtm:.6f}) must equal net_r ({cand['net_r']:.6f})"
+
+    # For SL exits specifically: close=104 shows a gain, but actual net_r is a loss
+    if cand["exit_reason"] == "SL":
+        assert cand["net_r"] < 0, "SL exit should be a loss"
+        assert exit_bar_mtm < 0, "Exit bar MTM must reflect the actual SL loss"
+
+
 def test_portfolio_vol_target_uses_mtm_daily_returns():
     """Bug 3: Daily portfolio returns should reflect MTM equity, not realized-only."""
     from backtesting.portfolio import run_portfolio_backtest

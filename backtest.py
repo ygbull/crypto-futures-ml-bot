@@ -12,6 +12,32 @@ from trade_sim import simulate_trade, REASON_MAP
 from utils import ensure_dir, symbol_to_filename
 
 
+def remap_model_windows(models_list, ds):
+    """Remap cutoff_ts -> cutoff_idx for shifted data. Drop unremappable windows.
+    Returns new list of shallow-copied window dicts with corrected indices.
+    Legacy windows without cutoff_ts are kept as-is."""
+    if "timestamp" not in ds.columns:
+        return [dict(m) for m in models_list]
+    ts_col = ds["timestamp"].values
+    n = len(ds)
+    valid = []
+    for m in models_list:
+        mc = dict(m)  # shallow copy
+        if "cutoff_ts" not in mc:
+            valid.append(mc)  # legacy
+            continue
+        expected_ts = np.datetime64(pd.Timestamp(mc["cutoff_ts"]))
+        if mc["cutoff_idx"] < n and ts_col[mc["cutoff_idx"]] == expected_ts:
+            valid.append(mc)  # index already correct
+            continue
+        new_idx = int(np.searchsorted(ts_col, expected_ts))
+        if new_idx < n and ts_col[new_idx] == expected_ts:
+            mc["cutoff_idx"] = new_idx
+            valid.append(mc)
+        # else: drop — timestamp not in data
+    return valid
+
+
 def build_rolling_predictions(ds, models_list, feature_cols, embargo=0):
     """
     Walk-forward prediction: for each bar, use the latest model
@@ -25,7 +51,7 @@ def build_rolling_predictions(ds, models_list, feature_cols, embargo=0):
     prob = np.full(n, 0.5)
     base_rates = np.full(n, 0.40)
 
-    sorted_models = sorted(models_list, key=lambda m: m["cutoff_idx"])
+    sorted_models = sorted(remap_model_windows(models_list, ds), key=lambda m: m["cutoff_idx"])
 
     if not sorted_models:
         return prob, base_rates
@@ -287,30 +313,28 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
     saved = load(f"{config.MODEL_DIR}/{fname}.joblib")
 
     # Fetch data
-    df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
+    df = await exec_.fetch_ohlcv_full(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
+                                      since_ms=config.TRAINING_START_MS)
     if df.empty:
         return
 
     funding = await exec_.fetch_funding_rates(symbol, limit=5000)
     oi = await exec_.fetch_open_interest(symbol, timeframe="1h", limit=5000)
-    cross = await exec_.fetch_cross_exchange_ohlcv(
-        symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
-        exchanges=config.CROSS_EXCHANGES
-    )
-    taker_vol = await exec_.fetch_taker_volume(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
-    ls_ratio = await exec_.fetch_long_short_ratio(symbol, limit=5000)
+    taker_vol = await exec_.fetch_taker_volume(symbol, config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
+                                                since_ms=config.TRAINING_START_MS)
     dvol = await exec_.fetch_dvol(currency=symbol.split("/")[0], limit=5000)
     liq = await exec_.fetch_liquidation_bars(symbol)
 
     # HTF data
     htf_dfs = {}
     for tf in config.HTF_TIMEFRAMES:
-        htf_dfs[tf] = await exec_.fetch_ohlcv_full(symbol, tf, limit=35000)
+        htf_dfs[tf] = await exec_.fetch_ohlcv_full(symbol, tf, limit=config.training_limit_for_timeframe(tf),
+                                                     since_ms=config.TRAINING_START_MS)
 
     df_feat, feature_cols = add_features(
         df, btc_df=btc_df if symbol != "BTC/USDT" else None,
-        funding_df=funding, oi_df=oi, cross_dfs=cross,
-        taker_vol_df=taker_vol, ls_ratio_df=ls_ratio, htf_dfs=htf_dfs,
+        funding_df=funding, oi_df=oi,
+        taker_vol_df=taker_vol, htf_dfs=htf_dfs,
         dvol_df=dvol, macro_df=macro_df, liq_df=liq,
         btc_dvol_df=btc_dvol_df,
     )
@@ -343,7 +367,11 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
 
     # Walk-forward: test from first model's cutoff + H embargo
     if isinstance(saved, dict) and "models_list" in saved:
-        first_cutoff = min(m["cutoff_idx"] for m in saved["models_list"])
+        remapped = remap_model_windows(saved["models_list"], ds)
+        if not remapped:
+            print(f"  All model windows unremappable, skipping {symbol}")
+            return
+        first_cutoff = min(m["cutoff_idx"] for m in remapped)
         test_start = first_cutoff + config.H + 1
     else:
         test_start = int(len(ds) * (1.0 - config.TEST_FRAC - config.VAL_FRAC))
@@ -378,7 +406,8 @@ async def run_symbol(symbol: str, exec_: AsyncExecutor, btc_df: pd.DataFrame | N
 async def main():
     ensure_dir(config.MODEL_DIR)
     exec_ = AsyncExecutor(config.EXCHANGE_ID, config.API_KEY, config.API_SECRET, config.DEFAULT_MARKET_TYPE, use_pro=False)
-    btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT)
+    btc_df = await exec_.fetch_ohlcv_full("BTC/USDT", config.TIMEFRAME, limit=config.TRAINING_DATA_LIMIT,
+                                          since_ms=config.TRAINING_START_MS)
     macro_df = await exec_.fetch_macro_data()
     btc_dvol_df = await exec_.fetch_dvol(currency="BTC", limit=38000)
 

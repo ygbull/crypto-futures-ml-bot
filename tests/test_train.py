@@ -338,7 +338,7 @@ def test_try_load_incremental_success(tmp_path):
     }
     dump(saved, tmp_path / "model.joblib")
 
-    cols, models, reason = _try_load_incremental(
+    cols, models, reason, _ = _try_load_incremental(
         str(tmp_path / "model.joblib"),
         available_cols=["f1", "f2", "f3", "f4", "f5"],
         current_config_hash="abc123",
@@ -352,7 +352,7 @@ def test_try_load_incremental_missing_model(tmp_path):
     """No .joblib file returns failure reason."""
     from train import _try_load_incremental
 
-    cols, models, reason = _try_load_incremental(
+    cols, models, reason, _ = _try_load_incremental(
         str(tmp_path / "nonexistent.joblib"),
         available_cols=["f1"],
         current_config_hash="abc",
@@ -373,7 +373,7 @@ def test_try_load_incremental_config_mismatch(tmp_path):
     }
     dump(saved, tmp_path / "model.joblib")
 
-    cols, models, reason = _try_load_incremental(
+    cols, models, reason, _ = _try_load_incremental(
         str(tmp_path / "model.joblib"),
         available_cols=["f1", "f2"],
         current_config_hash="new_hash",
@@ -393,7 +393,7 @@ def test_try_load_incremental_missing_cols(tmp_path):
     }
     dump(saved, tmp_path / "model.joblib")
 
-    cols, models, reason = _try_load_incremental(
+    cols, models, reason, _ = _try_load_incremental(
         str(tmp_path / "model.joblib"),
         available_cols=["f1", "f4"],  # f2, f3 missing
         current_config_hash="abc",
@@ -413,13 +413,143 @@ def test_try_load_incremental_no_models_list(tmp_path):
     }
     dump(saved, tmp_path / "model.joblib")
 
-    cols, models, reason = _try_load_incremental(
+    cols, models, reason, _ = _try_load_incremental(
         str(tmp_path / "model.joblib"),
         available_cols=["f1", "f2"],
         current_config_hash="abc",
     )
     assert cols is None
     assert "no models_list" in reason
+
+
+def test_try_load_incremental_returns_trained_at(tmp_path):
+    """4th return value is the trained_at from the saved model."""
+    from train import _try_load_incremental
+
+    saved = {
+        "feature_cols": ["f1", "f2"],
+        "config_hash": "abc",
+        "models_list": [{"cutoff_idx": 7000}],
+        "trained_at": "2026-04-01T00:00:00+00:00",
+    }
+    dump(saved, tmp_path / "model.joblib")
+
+    cols, models, reason, trained_at = _try_load_incremental(
+        str(tmp_path / "model.joblib"),
+        available_cols=["f1", "f2"],
+        current_config_hash="abc",
+    )
+    assert reason is None
+    assert trained_at == "2026-04-01T00:00:00+00:00"
+
+
+def test_training_start_date_in_config_hash():
+    """Changing TRAINING_START_DATE must change config hash."""
+    from train import _training_config_hash
+    from unittest.mock import patch
+
+    hash1 = _training_config_hash()
+    with patch.object(config, "TRAINING_START_DATE", "2023-01-01"):
+        hash2 = _training_config_hash()
+    assert hash1 != hash2, "TRAINING_START_DATE change must alter config hash"
+
+
+def test_training_data_limit_not_in_config_hash():
+    """Changing TRAINING_DATA_LIMIT (now dynamic) must NOT change config hash."""
+    from train import _training_config_hash
+    from unittest.mock import patch
+
+    hash1 = _training_config_hash()
+    with patch.object(config, "TRAINING_DATA_LIMIT", config.TRAINING_DATA_LIMIT + 10000):
+        hash2 = _training_config_hash()
+    assert hash1 == hash2, "TRAINING_DATA_LIMIT change must NOT alter config hash"
+
+
+def test_prepared_start_ts_mismatch_returns_reason(tmp_path):
+    """Mismatched prepared_start_ts returns incompatibility reason."""
+    from train import _try_load_incremental
+
+    saved = {
+        "feature_cols": ["f1", "f2"],
+        "config_hash": "abc",
+        "models_list": [{"cutoff_idx": 7000}],
+        "prepared_start_ts": "2022-01-01 00:00:00+00:00",
+    }
+    dump(saved, tmp_path / "model.joblib")
+
+    cols, models, reason, _ = _try_load_incremental(
+        str(tmp_path / "model.joblib"),
+        available_cols=["f1", "f2"],
+        current_config_hash="abc",
+        current_prepared_start_ts="2022-06-01 00:00:00+00:00",
+    )
+    assert cols is None
+    assert "prepared_start_ts changed" in reason
+
+
+def test_prepared_start_ts_match_allows_incremental(tmp_path):
+    """Matching prepared_start_ts allows incremental to proceed."""
+    from train import _try_load_incremental
+
+    saved = {
+        "feature_cols": ["f1", "f2"],
+        "config_hash": "abc",
+        "models_list": [{"cutoff_idx": 7000}],
+        "prepared_start_ts": "2022-01-01 00:00:00+00:00",
+    }
+    dump(saved, tmp_path / "model.joblib")
+
+    cols, models, reason, _ = _try_load_incremental(
+        str(tmp_path / "model.joblib"),
+        available_cols=["f1", "f2"],
+        current_config_hash="abc",
+        current_prepared_start_ts="2022-01-01 00:00:00+00:00",
+    )
+    assert reason is None
+    assert cols == ["f1", "f2"]
+
+
+def test_prepared_start_ts_none_skips_check(tmp_path):
+    """current_prepared_start_ts=None (default) skips the check for backward compat."""
+    from train import _try_load_incremental
+
+    saved = {
+        "feature_cols": ["f1", "f2"],
+        "config_hash": "abc",
+        "models_list": [{"cutoff_idx": 7000}],
+        "prepared_start_ts": "2022-01-01 00:00:00+00:00",
+    }
+    dump(saved, tmp_path / "model.joblib")
+
+    cols, models, reason, _ = _try_load_incremental(
+        str(tmp_path / "model.joblib"),
+        available_cols=["f1", "f2"],
+        current_config_hash="abc",
+        # No current_prepared_start_ts — should skip check
+    )
+    assert reason is None
+    assert cols == ["f1", "f2"]
+
+
+def test_prepared_start_ts_tz_naive_vs_aware(tmp_path):
+    """Timezone-naive and timezone-aware timestamps that represent the same time should match."""
+    from train import _try_load_incremental
+
+    saved = {
+        "feature_cols": ["f1", "f2"],
+        "config_hash": "abc",
+        "models_list": [{"cutoff_idx": 7000}],
+        "prepared_start_ts": "2022-01-01 00:00:00",  # tz-naive
+    }
+    dump(saved, tmp_path / "model.joblib")
+
+    cols, models, reason, _ = _try_load_incremental(
+        str(tmp_path / "model.joblib"),
+        available_cols=["f1", "f2"],
+        current_config_hash="abc",
+        current_prepared_start_ts="2022-01-01 00:00:00+00:00",  # tz-aware
+    )
+    assert reason is None
 
 
 # ---- Feature selection lock tests ----
@@ -909,6 +1039,53 @@ def test_max_train_bars_none_preserves_hash(monkeypatch):
     # Hash should be deterministic
     h_none2 = _training_config_hash()
     assert h_none == h_none2
+
+
+def test_training_config_hash_includes_max_features():
+    """Bug 4: _training_config_hash must include MAX_FEATURES_PER_MODEL so that
+    changing the feature cap triggers a full retrain in incremental mode."""
+    from training.core import _training_config_hash
+
+    orig = config.MAX_FEATURES_PER_MODEL
+    try:
+        config.MAX_FEATURES_PER_MODEL = 60
+        hash_60 = _training_config_hash()
+
+        config.MAX_FEATURES_PER_MODEL = 50
+        hash_50 = _training_config_hash()
+    finally:
+        config.MAX_FEATURES_PER_MODEL = orig
+
+    assert hash_60 != hash_50, \
+        "Config hash must change when MAX_FEATURES_PER_MODEL changes"
+
+
+def test_training_config_hash_includes_label_params():
+    """Bug 2: _training_config_hash must include all label-defining parameters."""
+    from training.core import _training_config_hash
+
+    label_params = [
+        ("SL_MULT", 99.0),
+        ("TP_MULT", 99.0),
+        ("STALE_THRESHOLD", -0.999),
+        ("STALE_VOL_SENSITIVITY", 99.0),
+        ("TIME_LIMIT_EARLY", 999),
+        ("ENABLE_SHORTS", not config.ENABLE_SHORTS),
+        ("USE_EMA_FILTER", not config.USE_EMA_FILTER),
+        ("FEE_ENTRY", 0.999),
+        ("FEE_EXIT", 0.999),
+        ("SLIPPAGE_ALPHA", 0.999),
+    ]
+    baseline = _training_config_hash()
+    for param_name, new_val in label_params:
+        orig = getattr(config, param_name)
+        try:
+            setattr(config, param_name, new_val)
+            changed = _training_config_hash()
+        finally:
+            setattr(config, param_name, orig)
+        assert changed != baseline, \
+            f"Changing {param_name} did not change config hash"
 
 
 # ── F4: Multi-model feature selection ──

@@ -2,109 +2,11 @@ import logging
 import pandas as pd
 import asyncio
 import os
-from typing import Optional, List, Dict
-
-import ccxt.pro as ccxtpro
+from typing import Optional
 
 from data.cache import _cache_path, _load_cache_async, _save_cache_async, CACHE_ONLY, CACHE_DIR
 
 logger = logging.getLogger("data")
-
-
-async def fetch_cross_exchange_ohlcv(
-        self, symbol: str, timeframe: str, limit: int,
-        exchanges: List[str] = None,
-) -> Dict[str, pd.DataFrame]:
-    """Fetch OHLCV from other exchanges for spread features. Public endpoints only."""
-    if exchanges is None:
-        exchanges = ["okx", "bybit"]
-
-    if self._cache_only:
-        results = {}
-        for exch_id in exchanges:
-            cache_file = _cache_path(symbol, f"{timeframe}_{exch_id}")
-            results[exch_id] = await _load_cache_async(cache_file)
-        return results
-
-    results = {}
-    for exch_id in exchanges:
-        cache_file = _cache_path(symbol, f"{timeframe}_{exch_id}")
-        cached_df = await _load_cache_async(cache_file)
-
-        # Determine symbol format for each exchange
-        if exch_id == "okx":
-            exch_symbol = symbol  # OKX uses BTC/USDT for spot
-        elif exch_id == "bybit":
-            exch_symbol = symbol
-        else:
-            exch_symbol = symbol
-
-        tf_seconds = self.exchange.parse_timeframe(timeframe)
-        since_ms = self.exchange.milliseconds() - (limit * tf_seconds * 1000)
-        fetch_since = since_ms
-
-        if not cached_df.empty:
-            since_dt = pd.to_datetime(since_ms, unit="ms", utc=True)
-            cached_df = cached_df[cached_df["timestamp"] >= since_dt]
-            if not cached_df.empty:
-                last_ts = int(cached_df["timestamp"].max().timestamp() * 1000)
-                fetch_since = last_ts + 1
-
-        # Use persistent cross-exchange instance if available
-        exch = self._cross_exchanges.get(exch_id) if hasattr(self, '_cross_exchanges') else None
-        _owned_exch = False
-        try:
-            if exch is None:
-                exch_cls = getattr(ccxtpro, exch_id)
-                exch = exch_cls({"enableRateLimit": True})
-                _owned_exch = True
-
-            all_rows = []
-            cur_since = fetch_since
-            remaining = max(0, limit - len(cached_df))
-
-            while len(all_rows) < remaining:
-                batch = min(1000, remaining - len(all_rows))
-                rows = await exch.fetch_ohlcv(exch_symbol, timeframe, since=cur_since, limit=batch)
-                if not rows:
-                    break
-                if all_rows:
-                    last_ts = all_rows[-1][0]
-                    rows = [r for r in rows if r[0] > last_ts]
-                    if not rows:
-                        break
-                all_rows.extend(rows)
-                cur_since = all_rows[-1][0] + 1
-                if len(all_rows) < remaining:
-                    await asyncio.sleep(0.2)
-
-            if all_rows:
-                new_df = pd.DataFrame(all_rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
-                new_df["timestamp"] = pd.to_datetime(new_df["timestamp"], unit="ms", utc=True)
-                logger.debug("%s: fetched %d candles for %s", exch_id, len(new_df), symbol)
-            else:
-                new_df = pd.DataFrame()
-
-            df = pd.concat([cached_df, new_df], ignore_index=True) if not cached_df.empty or not new_df.empty else pd.DataFrame()
-            if not df.empty:
-                df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-                if all_rows:
-                    await _save_cache_async(df, cache_file)
-                if len(df) > limit:
-                    df = df.tail(limit).reset_index(drop=True)
-            results[exch_id] = df
-
-        except Exception as e:
-            logger.warning("%s fetch failed for %s: %s", exch_id, symbol, e)
-            results[exch_id] = pd.DataFrame()
-        finally:
-            if _owned_exch and exch is not None:
-                try:
-                    await exch.close()
-                except Exception:
-                    pass
-
-    return results
 
 
 async def _fetch_dvol_range(currency, resolution, start_ms, end_ms, sleep_s):
@@ -203,7 +105,7 @@ async def fetch_dvol(
     # Merge with cache, deduplicate, save FULL cache to disk
     df = pd.concat([cached_df, new_df], ignore_index=True) if not cached_df.empty or not new_df.empty else pd.DataFrame(columns=["timestamp", "dvol"])
     if not df.empty:
-        df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+        df = df.drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp").reset_index(drop=True)
         if all_rows:
             await _save_cache_async(df, cache_file)
 
@@ -272,7 +174,7 @@ async def fetch_macro_data(self, lookback_days: int = 365 * 4) -> pd.DataFrame:
     if not cached_df.empty:
         macro = pd.concat([cached_df, macro], ignore_index=True)
     if not macro.empty:
-        macro = macro.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+        macro = macro.drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp").reset_index(drop=True)
         await _save_cache_async(macro, cache_file)
 
     return macro
@@ -300,7 +202,7 @@ async def fetch_fear_greed(self, limit: int = 2000) -> pd.DataFrame:
         df = pd.DataFrame(rows).sort_values("timestamp").reset_index(drop=True)
 
         if not cached.empty:
-            df = pd.concat([cached, df]).drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+            df = pd.concat([cached, df]).drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp").reset_index(drop=True)
         await _save_cache_async(df, cache_file)
         logger.info("Fear & Greed: %d rows", len(df))
         return df
@@ -331,7 +233,7 @@ async def fetch_defi_tvl(self) -> pd.DataFrame:
         df = pd.DataFrame(rows).sort_values("timestamp").reset_index(drop=True)
 
         if not cached.empty:
-            df = pd.concat([cached, df]).drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+            df = pd.concat([cached, df]).drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp").reset_index(drop=True)
         await _save_cache_async(df, cache_file)
         logger.info("DeFi TVL: %d rows", len(df))
         return df
@@ -362,7 +264,7 @@ async def fetch_blockchain_info(self, metric: str = "hash-rate") -> pd.DataFrame
         df = pd.DataFrame(rows).sort_values("timestamp").reset_index(drop=True)
 
         if not cached.empty:
-            df = pd.concat([cached, df]).drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+            df = pd.concat([cached, df]).drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp").reset_index(drop=True)
         await _save_cache_async(df, cache_file)
         logger.info("Blockchain %s: %d rows", metric, len(df))
         return df
