@@ -83,9 +83,9 @@ EMBARGO = H
 
 # ===== Rolling Retraining =====
 ROLLING_RETRAIN = True
-RETRAIN_PERIOD = 96 * BAR_MULT * 3    # retrain every ~3 days (more walk-forward windows)
-MIN_TRAIN_BARS = 96 * BAR_MULT * 60   # minimum 60 days of training data
-VAL_BARS = 96 * BAR_MULT * 14         # 14 days validation
+RETRAIN_PERIOD = 24 * BAR_MULT * 7    # retrain every 7 days (1 window per weekly incremental run)
+MIN_TRAIN_BARS = 96 * BAR_MULT * 60   # minimum 240 days of training data
+VAL_BARS = 96 * BAR_MULT * 14         # 56 days validation
 MAX_TRAIN_BARS = None  # None = expanding window (default). Set to int for sliding window cap.
 
 # ===== XGBoost =====
@@ -218,7 +218,7 @@ FRAC_PER_TRADE = float(os.getenv("FRAC_PER_TRADE", "0.02"))  # % of equity per t
 EQUITY_PER_TRADE = 0.08          # base fraction for compounding mode (8%)
 MAX_EQUITY_PER_TRADE = 0.15      # cap for compounding mode (15%)
 # Live OHLCV fetch limit: must cover longest non-excluded feature window
-# dxy_roc = pct_change(96 * BAR_MULT * 5) = 1920 bars, need 1921 + warmup margin
+# yield_curve_z = rolling(24 * BAR_MULT * 20) = 1920 bars at 15m; 2500 leaves warmup margin
 LIVE_OHLCV_LIMIT = 2500
 
 LIVE_CONFIDENCE_SIZING = False   # disabled: creates untested divergence from backtest

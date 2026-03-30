@@ -119,7 +119,7 @@ async def fetch_dvol(
 async def fetch_macro_data(self, lookback_days: int = 365 * 4) -> pd.DataFrame:
     """Fetch daily macro indicators: VIX, DXY, 10Y yield, yield curve spread.
     Uses yfinance (no auth). Daily resolution, forward-fill to sub-daily bars."""
-    cache_file = os.path.join(CACHE_DIR, "macro_daily.csv")
+    cache_file = os.path.join(CACHE_DIR, "macro_daily_v2.csv")
     cached_df = await _load_cache_async(cache_file)
     if self._cache_only:
         return cached_df if not cached_df.empty else pd.DataFrame(columns=["timestamp"])
@@ -169,6 +169,13 @@ async def fetch_macro_data(self, lookback_days: int = 365 * 4) -> pd.DataFrame:
     # Yield curve: 10Y - 3M spread
     if "yield_10y" in macro.columns and "yield_3m" in macro.columns:
         macro["yield_curve"] = macro["yield_10y"] - macro["yield_3m"]
+
+    # Shift macro timestamps +1 day: daily close values (e.g., Jan 5 ~21:00 UTC)
+    # become available starting the NEXT day (Jan 6 00:00 UTC), preventing
+    # same-day timing bias. The model only sees yesterday's close, matching
+    # what's actually knowable intraday in live trading.
+    if "timestamp" in macro.columns and not macro.empty:
+        macro["timestamp"] = macro["timestamp"] + pd.Timedelta(days=1)
 
     # Merge with cache
     if not cached_df.empty:

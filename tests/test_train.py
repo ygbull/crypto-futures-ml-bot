@@ -454,6 +454,58 @@ def test_training_start_date_in_config_hash():
     assert hash1 != hash2, "TRAINING_START_DATE change must alter config hash"
 
 
+def test_alt_data_excluded_before_selection():
+    """ALT_DATA_FEATURES must be excluded BEFORE entering select_features().
+
+    Bug 4: constant alt-data features participate in correlation pruning and
+    importance ranking, perturbing ordinal ranks of real features. They must
+    be filtered from the input to select_features(), not just from its output.
+    """
+    from unittest.mock import patch
+    from training.core import _run_feature_selection, ALT_DATA_FEATURES
+
+    # Create synthetic dataset with normal features + all alt-data features
+    n = 30000
+    rng = np.random.RandomState(42)
+
+    normal_features = [f"f{i}" for i in range(20)]
+    alt_features = list(ALT_DATA_FEATURES)
+    all_features = normal_features + alt_features
+
+    data = {col: rng.randn(n) for col in normal_features}
+    # Alt-data features are constant (as they are in practice)
+    for col in alt_features:
+        data[col] = 0.0
+    data["y"] = rng.randint(0, 2, n)
+
+    ds = pd.DataFrame(data)
+
+    # Patch select_features to capture what columns it receives
+    captured_cols = []
+
+    def mock_select_features(X, y, feature_cols):
+        captured_cols.append(list(feature_cols))
+        # Return a subset (normal behavior)
+        return feature_cols[:10]
+
+    with patch("training.core.select_features", side_effect=mock_select_features):
+        result = _run_feature_selection(ds, all_features)
+
+    assert len(captured_cols) == 1, "select_features should be called exactly once"
+    cols_passed = captured_cols[0]
+
+    # Assert NO alt-data features were passed to select_features
+    unexpected = set(cols_passed) & ALT_DATA_FEATURES
+    assert len(unexpected) == 0, (
+        f"ALT_DATA_FEATURES unexpected into select_features(): {unexpected}. "
+        f"They must be filtered BEFORE selection, not just after."
+    )
+
+    # Assert the result also contains no alt-data features
+    result_unexpected = set(result) & ALT_DATA_FEATURES
+    assert len(result_unexpected) == 0, f"Alt-data in result: {result_unexpected}"
+
+
 def test_training_data_limit_not_in_config_hash():
     """Changing TRAINING_DATA_LIMIT (now dynamic) must NOT change config hash."""
     from train import _training_config_hash
@@ -1018,6 +1070,15 @@ def test_sliding_window_none_preserves_expanding(monkeypatch):
     last_window = result["models_list"][-1]
     # Expanding from bar 0 → train_size should be much larger than MIN_TRAIN_BARS
     assert last_window["train_size"] > config.MIN_TRAIN_BARS
+
+
+def test_retrain_period_in_config_hash(monkeypatch):
+    """Phase 2: Changing RETRAIN_PERIOD must change config hash (force full retrain)."""
+    from training.core import _training_config_hash
+    h1 = _training_config_hash()
+    monkeypatch.setattr(config, "RETRAIN_PERIOD", config.RETRAIN_PERIOD + 100)
+    h2 = _training_config_hash()
+    assert h1 != h2, "Config hash must change when RETRAIN_PERIOD changes"
 
 
 def test_max_train_bars_in_config_hash(monkeypatch):

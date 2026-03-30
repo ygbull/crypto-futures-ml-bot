@@ -73,3 +73,26 @@ def test_training_start_date_future_raises():
     # We can't easily test module-level raises, but we verify the guard exists
     assert hasattr(config, '_TRAINING_START_DT')
     assert config._TRAINING_START_DT < datetime.now(timezone.utc)
+
+
+# ---- Retrain cadence tests (Phase 2 double-BAR_MULT fix) ----
+
+def test_retrain_period_value():
+    """RETRAIN_PERIOD must be 24 * BAR_MULT * 7 = 672 bars (7 days at 15m)."""
+    expected = 24 * config.BAR_MULT * 7  # 672
+    assert config.RETRAIN_PERIOD == expected, (
+        f"RETRAIN_PERIOD={config.RETRAIN_PERIOD}, expected {expected} "
+        f"(24 * BAR_MULT * 7 = 7 days)"
+    )
+
+
+def test_min_train_bars_value():
+    """MIN_TRAIN_BARS must be 96 * BAR_MULT * 60 = 23040 bars (240 days at 15m)."""
+    expected = 96 * config.BAR_MULT * 60  # 23040
+    assert config.MIN_TRAIN_BARS == expected
+
+
+def test_val_bars_value():
+    """VAL_BARS must be 96 * BAR_MULT * 14 = 5376 bars (56 days at 15m)."""
+    expected = 96 * config.BAR_MULT * 14  # 5376
+    assert config.VAL_BARS == expected

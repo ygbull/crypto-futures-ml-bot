@@ -242,10 +242,13 @@ ALT_DATA_FEATURES = frozenset({
 
 def _run_feature_selection(ds, raw_feature_cols):
     """Run feature selection + strip alt-data features not available at inference."""
-    X_all = ds[raw_feature_cols].astype(float)
+    # Exclude alt-data features BEFORE selection to prevent rank perturbation
+    # from constant-zero columns affecting correlation pruning and importance ranking.
+    clean_cols = [c for c in raw_feature_cols if c not in ALT_DATA_FEATURES]
+    X_all = ds[clean_cols].astype(float)
     y_all = ds["y"].astype(int)
-    selected = select_features(X_all, y_all, raw_feature_cols)
-    return [c for c in selected if c not in ALT_DATA_FEATURES]
+    selected = select_features(X_all, y_all, clean_cols)
+    return [c for c in selected if c not in ALT_DATA_FEATURES]  # safety net
 
 
 def _safe_fit_calibrator(probs, y_true):

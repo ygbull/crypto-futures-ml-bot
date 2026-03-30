@@ -49,7 +49,17 @@ def add_context_features(
             vmean = h["volume"].rolling(24).mean()
             h[pfx + "vol_ratio"] = (h["volume"] / vmean.replace(0, np.nan)).fillna(1.0)
 
-            # Merge to 15m using merge_asof (no timing)
+            # Shift HTF timestamps forward by (htf_period - base_bar_period).
+            # A 1h bar stamped 13:00 (closes 13:59) becomes 13:45, so:
+            #   - merge_asof at 13:30 finds 12:45 (=12:00 bar) → correct, 13:00 incomplete
+            #   - merge_asof at 13:45 finds 13:45 (=13:00 bar) → correct, just completed
+            # This aligns training with live, where _drop_incomplete_bar removes
+            # in-progress HTF bars and the boundary bar becomes visible at the
+            # base bar coinciding with its close.
+            _htf_delta = pd.Timedelta(tf_name) - pd.Timedelta(minutes=config.BAR_MINUTES)
+            h["timestamp"] = h["timestamp"] + _htf_delta
+
+            # Merge to 15m using merge_asof (HTF shift prevents timing)
             htf_cols = [c for c in h.columns if c.startswith(pfx)]
             d = pd.merge_asof(d, h[["timestamp"] + htf_cols], on="timestamp", direction="backward")
             for c in htf_cols:
@@ -154,8 +164,8 @@ def add_context_features(
         # VIX
         if "vix" in d.columns:
             d["vix"] = d["vix"].ffill().fillna(20.0)
-            vix_z = ((d["vix"] - d["vix"].rolling(96 * M * 5, min_periods=1).mean()) /
-                     d["vix"].rolling(96 * M * 5, min_periods=1).std().replace(0, 1)).fillna(0.0)
+            vix_z = ((d["vix"] - d["vix"].rolling(24 * M * 5, min_periods=1).mean()) /
+                     d["vix"].rolling(24 * M * 5, min_periods=1).std().replace(0, 1)).fillna(0.0)
         else:
             d["vix"] = 20.0
             vix_z = pd.Series(0.0, index=d.index)
@@ -163,15 +173,15 @@ def add_context_features(
         # DXY rate of change (5-day)
         if "dxy" in d.columns:
             d["dxy"] = d["dxy"].ffill().fillna(100.0)
-            dxy_roc = d["dxy"].pct_change(96 * M * 5).fillna(0.0)
+            dxy_roc = d["dxy"].pct_change(24 * M * 5).fillna(0.0)
         else:
             dxy_roc = pd.Series(0.0, index=d.index)
 
         # Yield curve (10Y - 3M)
         if "yield_curve" in d.columns:
             d["yield_curve"] = d["yield_curve"].ffill().fillna(0.0)
-            yield_curve_z = ((d["yield_curve"] - d["yield_curve"].rolling(96 * M * 20, min_periods=1).mean()) /
-                              d["yield_curve"].rolling(96 * M * 20, min_periods=1).std().replace(0, 1)).fillna(0.0)
+            yield_curve_z = ((d["yield_curve"] - d["yield_curve"].rolling(24 * M * 20, min_periods=1).mean()) /
+                              d["yield_curve"].rolling(24 * M * 20, min_periods=1).std().replace(0, 1)).fillna(0.0)
         else:
             d["yield_curve"] = 0.0
             yield_curve_z = pd.Series(0.0, index=d.index)
@@ -191,7 +201,7 @@ def add_context_features(
         d = pd.merge_asof(d, fg, on="timestamp", direction="backward")
         d["fear_greed"] = d["fear_greed_raw"].ffill().fillna(50.0) / 100.0
         d["fear_greed_z"] = _zscore(d["fear_greed"], 60 * M)
-        d["fear_greed_change"] = d["fear_greed"].diff(5 * 96 * M).fillna(0.0)
+        d["fear_greed_change"] = d["fear_greed"].diff(5 * 24 * M).fillna(0.0)
     else:
         fg_cols = {"fear_greed": 0.5, "fear_greed_z": 0.0, "fear_greed_change": 0.0}
         d = pd.concat([d, pd.DataFrame(fg_cols, index=d.index)], axis=1)
@@ -204,8 +214,8 @@ def add_context_features(
         tvl = defi_tvl_df[["timestamp", "defi_tvl"]].copy().sort_values("timestamp")
         d = pd.merge_asof(d, tvl, on="timestamp", direction="backward")
         d["defi_tvl"] = d["defi_tvl"].ffill().fillna(0.0)
-        d["defi_tvl_change_7d"] = d["defi_tvl"].pct_change(7 * 96 * M).fillna(0.0)
-        d["defi_tvl_z"] = _zscore(d["defi_tvl"], 30 * 96 * M)
+        d["defi_tvl_change_7d"] = d["defi_tvl"].pct_change(7 * 24 * M).fillna(0.0)
+        d["defi_tvl_z"] = _zscore(d["defi_tvl"], 30 * 24 * M)
     else:
         tvl_cols = {"defi_tvl_change_7d": 0.0, "defi_tvl_z": 0.0}
         d = pd.concat([d, pd.DataFrame(tvl_cols, index=d.index)], axis=1)
@@ -223,7 +233,7 @@ def add_context_features(
                 d[col] = d[col].ffill().fillna(0.0)
                 # 30-day rate of change
                 roc_col = f"{col}_roc_30d"
-                d[roc_col] = d[col].pct_change(30 * 96 * M).fillna(0.0)
+                d[roc_col] = d[col].pct_change(30 * 24 * M).fillna(0.0)
                 feature_cols.append(roc_col)
     else:
         bc_cols = {f"{metric}_roc_30d": 0.0 for metric in ["hash_rate", "n_unique_addresses"]}

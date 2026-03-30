@@ -205,10 +205,14 @@ def main():
     if n_workers == 1:
         for s in symbols:
             try:
-                load_and_train(s, n_workers=1, incremental=args.incremental,
-                              max_windows=args.max_windows,
-                              incremental_strict=args.incremental_strict)
-                succeeded.append(s)
+                result = load_and_train(s, n_workers=1, incremental=args.incremental,
+                                        max_windows=args.max_windows,
+                                        incremental_strict=args.incremental_strict)
+                if result is None:
+                    failed.append(s)
+                    print(f"  ❌ {s}: training produced no models")
+                else:
+                    succeeded.append(s)
             except IncrementalIncompatibleError as e:
                 incompatible.append(s)
                 print(f"  ⚠️ {s}: {e}")
@@ -223,8 +227,12 @@ def main():
                                       args.incremental_strict) for s in symbols}
             for s, future in futures.items():
                 try:
-                    future.result()
-                    succeeded.append(s)
+                    result = future.result()
+                    if result is None:
+                        failed.append(s)
+                        print(f"  ❌ {s}: training produced no models")
+                    else:
+                        succeeded.append(s)
                 except IncrementalIncompatibleError as e:
                     incompatible.append(s)
                     print(f"  ⚠️ {s}: {e}")

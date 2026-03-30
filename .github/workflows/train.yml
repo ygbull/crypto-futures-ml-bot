@@ -65,9 +65,9 @@ jobs:
         run: |
           set +e
           if [ "${{ github.event.inputs.mode }}" = "full" ]; then
-            python train.py --max-windows 30 --strict
+            python train.py --strict
           else
-            python train.py --incremental --max-windows 30 --strict --incremental-strict
+            python train.py --incremental --max-windows 45 --strict --incremental-strict
           fi
           echo "exit_code=$?" >> "$GITHUB_OUTPUT"
           exit 0
