@@ -6,15 +6,19 @@ DEPLOYMENT.md
 
 # Models
 /models/
+/models
 
 # CatBoost training artifacts (auto-generated, not useful to track)
 catboost_info/
+catboost_info
 
 # Data cache
 /cache/
+/cache
 
 # Prepared data (regenerate with prepare.py)
 /prepared/
+/prepared
 
 # Python
 __pycache__/
