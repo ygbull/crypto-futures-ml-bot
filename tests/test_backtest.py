@@ -273,7 +273,9 @@ def test_backtest_frozen_reference():
     assert res["n_trades"] > 0, "Must produce trades with p=0.65, br=0.40"
 
     # ---- FROZEN REFERENCE VALUES ----
-    # Updated 2026-04-06: MIN_ADX changed from 18 to 0 (ADX gate disabled)
+    # Updated 2026-04-06: MIN_ADX changed from 18 to 0 (ADX gate disabled).
+    # 2026-04-28: MIN_ADX raised to 10 — frozen values unchanged because the
+    # synthetic test data's adx14 stays above 10 in all candidate bars.
     assert res["n_trades"] == 48
     assert abs(res["final_equity"] - 1014.6399) < 0.01
     assert abs(res["sharpe"] - 2.1328) < 0.01

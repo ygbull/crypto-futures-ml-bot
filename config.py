@@ -151,10 +151,10 @@ TAU_EDGE = 0.05
 # TAU_IN, TAU_OUT, NO_TRADE_LO, NO_TRADE_HI: superseded by dynamic
 # thresholds computed as base_rate +/- offsets in backtest/live code.
 
-# ADX gate disabled (default 0): ablation showed adx14 model feature handles
-# regime filtering; low-ADX trades have best win rate (64.5%) and PF (1.92).
-# Override via env MIN_ADX=10 to re-enable if live monitoring shows degradation.
-MIN_ADX = float(os.getenv("MIN_ADX", "0"))
+# the best PF and least-negative Sharpe across fixed/compounding/fractional vs
+# 0/5/15/18. Stricter values (15, 18) over-filter and drop PF to 0.65-0.72.
+# Override via env MIN_ADX=0 to disable, or 18 for a stricter cut.
+MIN_ADX = float(os.getenv("MIN_ADX", "10"))
 USE_EMA_FILTER = True
 
 TIME_LIMIT_EARLY = 10 * BAR_MULT
@@ -245,4 +245,4 @@ DB_HOST = os.getenv("DB_HOST", "postgres")
 DB_PORT = int(os.getenv("DB_PORT", "5432"))
 DB_NAME = os.getenv("DB_NAME", "crypto_bot")
 DB_USER = os.getenv("DB_USER", "bot")
-DB_PASSWORD = REDACTED"DB_PASSWORD", "bot_password")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "bot_password")
